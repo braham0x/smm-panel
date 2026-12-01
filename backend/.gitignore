@@ -1,0 +1,5 @@
+.env
+data/
+data-test*/
+node_modules/
+data-manual/
