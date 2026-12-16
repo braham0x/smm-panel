@@ -1,4 +1,6 @@
-# SMM Panel
+# Zorva (SMM Panel)
+
+Brand name: **Zorva** (set 2026-12-14; storefront rebranded, order IDs use `ZRV-`). Supplier: SMMGen picked 2026-12-06 after SMMWiz proved too slow; signed in as braham0x 2026-12-16, $1 deposit + speed test next. See supplier trace/shortlist docs.
 
 A social media services panel: buy followers, likes, views, comments and Telegram subscribers, plus a marketplace for social media accounts. Customers pay by bank transfer or crypto.
 
