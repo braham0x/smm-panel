@@ -1,19 +1,91 @@
-# Zorva (SMM Panel)
+# Zorva / ZPay — Dev Handoff
 
-Brand name: **Zorva** (set 2026-12-14; storefront rebranded, order IDs use `ZRV-`). Supplier: SMMGen picked 2026-12-06 after SMMWiz proved too slow; signed in as braham0x 2026-12-16, $1 deposit + speed test next. See supplier trace/shortlist docs.
+Last updated: 2026-12-23. Owner: Braham (github.com/braham0x).
 
-A social media services panel: buy followers, likes, views, comments and Telegram subscribers, plus a marketplace for social media accounts. Customers pay by bank transfer or crypto.
+**Zorva** is an SMM panel (followers/views/likes, accounts & pages, Telegram
+subscribers) live at **https://zorvahub.org** (Cloudflare Pages, project
+`zorva`). **ZPay** is the reusable crypto payment brand/method built for it
+(US customers + international), intended for reuse on other products.
+A future ZPay idea (not built): multi-currency card for Nigerians paying
+internationally (EUR/GBP/rupee/HKD etc.).
 
-## Parts
+## Current state (2026-12-23)
 
-- **Storefront** — the public website. Built as a Muse web artifact (slug `smm-panel`). It has a 20-service catalogue priced in Naira per 1,000, an accounts marketplace, and an order + tracking flow.
-- **Backend** — `backend/` (plain Node.js, zero dependencies). Talks to a wholesale SMM supplier's API (standard Perfect Panel `/api/v2`) and forwards customer orders automatically, polls order status, and applies the Naira markup. See [backend/README.md](backend/README.md).
+- Site live on zorvahub.org + www, policy pages (Terms/Privacy/Refund),
+  support@zorvahub.org (Cloudflare Email Routing -> owner's Gmail).
+- Approved retail prices per 1,000: IG likes ₦500, IG followers ₦3,500,
+  YouTube views ₦1,200, TikTok views ₦400, X views ₦150.
+- Supplier: **SMMGen** (Perfect Panel `/api/v2`, form format). Speed test:
+  YouTube views delivered fast (+674 of 1,000 in ~6 min); IG/X unconfirmed.
+- **Paystack** chosen for NGN (card + dedicated virtual account). Signup
+  done, compliance/activation pending (~3 days), **test mode only**.
+  Test checkout verified end-to-end. Dedicated NUBAN blocked until
+  Paystack enables it (403 feature_unavailable; email support@paystack.com).
+  Fees passed to customer: card 1.5%+₦100 (cap ₦2,000, ₦100 waived
+  <₦2,500), transfer/DVA 1% cap ₦300.
+- **ZPay crypto**: automated USDT watcher, BEP-20 / Polygon / Solana
+  (Base dropped — bridged USDT, not official Tether). Unique-amount
+  invoices, official-contract-only matching (fake tokens ignored),
+  confirmations, idempotent wallet credit, Telegram alerts.
+  Official USDT contracts shown on site:
+  - BEP-20 `0x55d398326f99059fF775485246999027B3197955`
+  - Polygon `0xc2132D05D31c914a87C6611C10748AEb04B58e8F`
+  - Solana `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB`
+- **Support**: ticket system + instant FAQ auto-replies + Telegram alerts
+  (`backend/support.js`, `backend/docs/support-and-fraud.md`).
+- Tests: 65 passing (Paystack 15 + crypto 13 + support 16 + supplier 21),
+  mocked RPC/APIs, no live money in tests.
 
-## How orders flow
+## Not live yet / TODO
 
-- **Manual mode (default, no backend needed):** the customer places an order, gets an order ID, pays by bank transfer or crypto, and sends payment proof on WhatsApp/Telegram. The owner fulfils it by hand.
-- **Auto mode:** set `window.SMM_API_BASE` on the storefront to the backend URL and the site loads the live catalogue from the backend, sends orders straight to the supplier, and tracks live status.
+1. Backend on always-on HTTPS host (watcher + webhook must run 24/7).
+2. Wallet debit on order placement (server-side balance check/deduct).
+3. Site frontend wired to backend fund/order/support endpoints.
+4. Owner's public USDT receive addresses (EVM + Solana) in env.
+5. Paystack live keys after compliance + DVA enablement; webhook URL set.
+6. $1-2 live ZPay test per network; 48h drop check on speed-test orders.
+7. Accounts & Pages / Telegram subs: coming-soon/manual until first
+   paying customers — do not build deep manual features yet.
 
-## Connecting a real supplier
+## Layout
 
-The backend is configured for JustAnotherPanel by default; switching supplier is a one-line `SUPPLIER_API_URL` change. It needs a supplier account, an API key (env var only, never in code), and a funded balance. Full steps in [backend/README.md](backend/README.md). The backend needs a small always-on host (VPS, Render/Railway free tier) — it cannot run on a static page, and the API key must never go in the frontend.
+- `site/index.html` — exported storefront (single file, deploy to
+  Cloudflare Pages; source is a Muse web artifact, slug `smm-panel`).
+- `backend/` — plain Node.js, zero dependencies. See `backend/README.md`.
+  - `server.js` routes, `supplier.js` SMMGen client, `paystack.js`,
+    `wallet.js` ledger, `crypto.js` ZPay watcher, `support.js`,
+    `notify.js` Telegram, `config.js` env config.
+  - `backend/test/run-tests.sh` runs the suite.
+- `assets/zorva-logo.png` — logo (white Z/ZORVA on navy).
+
+## Run / deploy
+
+```sh
+cd backend && cp .env.example .env   # fill env, NEVER commit .env
+node server.js                       # PORT env, default 4000
+bash test/run-tests.sh
+```
+
+Site: deploy `site/index.html` to Cloudflare Pages project `zorva`
+(custom domains zorvahub.org, www.zorvahub.org).
+
+## Env vars (names only — values never in repo/chat)
+
+Supplier: `SUPPLIER_NAME/API_URL/API_KEY/API_FORMAT/TIMEOUT_MS`,
+`MARKUP_MULTIPLIER`, `USD_NGN_RATE`, `PRICE_ROUND_NGN`.
+Paystack: `PAYSTACK_SECRET_KEY/PUBLIC_KEY/CALLBACK_URL/DVA_BANK`,
+`MIN_FUND_NGN`, `MAX_FUND_NGN`.
+ZPay: `ZORVA_USDT_BEP20_ADDRESS/POLYGON_ADDRESS/SOLANA_ADDRESS`
+(public addresses only, never keys/seeds), `BSC_RPC_URLS`,
+`POLYGON_RPC_URLS`, `SOLANA_RPC_URLS`, `CRYPTO_CONFIRMATIONS*`,
+`CRYPTO_POLL_INTERVAL_MS`, `CRYPTO_INVOICE_EXPIRY_MINUTES`.
+Support/admin: `ADMIN_TOKEN`, `SUPPORT_RATE_LIMIT_PER_HOUR`.
+Alerts: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
+Server: `PORT`, `CORS_ORIGIN`, `DATA_DIR`.
+
+## Rules for devs
+
+- Secrets in env only. Never commit `.env`, `backend/data*`, keys, tokens.
+- No fake inventory/prices; no fake payment success states.
+- Customers never asked for password/seed/OTP. Support never asks either.
+- Order IDs `ZRV-`, support tickets `ZRV-SUP-`.

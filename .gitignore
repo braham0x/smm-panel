@@ -1,0 +1,7 @@
+.env
+backend/.env
+backend/data/
+backend/data-manual/
+backend/data-test*/
+node_modules/
+*.log

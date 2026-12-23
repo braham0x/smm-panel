@@ -14,6 +14,23 @@
  *   GET  /api/orders/:id        live status from the supplier
  *   POST /api/orders/:id/cancel
  *   POST /api/orders/:id/refill
+ *   POST /api/wallet/fund/card            {customerId, email, amountNgn}
+ *                                          -> Paystack hosted checkout URL
+ *   POST /api/wallet/fund/virtual-account {customerId, email, firstName?, lastName?, phone?}
+ *                                          -> customer's permanent DVA number
+ *   GET  /api/wallet/:customerId          wallet balance (NGN + kobo) + history
+ *   POST /api/paystack/webhook            Paystack events (HMAC-verified);
+ *                                          charge.success credits the wallet
+ *   POST /api/wallet/fund/crypto          {customerId, email, amountUsd|amountNgn,
+ *                                           network: bep20|polygon|solana}
+ *                                          -> unique-amount USDT invoice
+ *   GET  /api/wallet/fund/crypto/:id      invoice status (pending/detected/paid)
+ *   POST /api/support/tickets             {name, email, orderId?, category, message}
+ *                                          -> ticket + instant FAQ auto-reply
+ *   GET  /api/support/tickets/:id?email=  customer status lookup (id + email)
+ *   GET  /api/admin/support/tickets       admin list (ADMIN_TOKEN bearer)
+ *   GET  /api/admin/support/tickets/:id   admin read one
+ *   PATCH /api/admin/support/tickets/:id  admin reply / status / priority
  *
  * Orders are stored locally in data/orders.json: our order id (SMM-XXXXXX)
  * mapped to the supplier order id. If the supplier is unreachable or returns
@@ -24,8 +41,39 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { SupplierClient, SupplierError } = require('./supplier');
+const { PaystackClient, verifyWebhookSignature } = require('./paystack');
+const { WalletStore, publicWallet } = require('./wallet');
+const { makeNotifier } = require('./notify');
+const { CryptoPayments } = require('./crypto');
+const { SupportTickets, CATEGORIES, isAdminToken } = require('./support');
 const config = require('./config');
+
+const walletStore = new WalletStore(config.dataDir);
+const notifier = makeNotifier({
+  botToken: config.telegramBotToken,
+  chatId: config.telegramChatId,
+});
+const cryptoPayments = new CryptoPayments({
+  dataDir: config.dataDir,
+  addresses: config.usdtAddresses,
+  walletStore,
+  notifier,
+  chains: Object.fromEntries(Object.keys(config.usdtAddresses).map((k) => [k, {
+    rpcUrls: config.cryptoRpcUrls[k].length ? config.cryptoRpcUrls[k] : undefined,
+    confirmations: config.cryptoConfirmations[k],
+  }])),
+  expiryMinutes: config.cryptoInvoiceExpiryMinutes,
+  pollIntervalMs: config.cryptoPollIntervalMs,
+  usdNgnRate: config.usdNgnRate,
+});
+
+const supportTickets = new SupportTickets({
+  dataDir: config.dataDir,
+  notifier,
+  rateLimitPerHour: config.supportRateLimitPerHour,
+});
 
 const ORDERS_FILE = path.join(config.dataDir, 'orders.json');
 const SERVICES_CACHE_FILE = path.join(config.dataDir, 'services-cache.json');
@@ -38,8 +86,8 @@ fs.mkdirSync(config.dataDir, { recursive: true });
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': config.corsOrigin,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   };
 }
 
@@ -97,6 +145,37 @@ function notConfiguredError() {
     new Error('Supplier not configured: set SUPPLIER_API_KEY on the backend.'),
     { status: 503 }
   );
+}
+
+function paystackOrNull() {
+  if (!config.paystackSecretKey) return null;
+  return new PaystackClient({
+    secretKey: config.paystackSecretKey,
+    baseUrl: config.paystackBaseUrl,
+  });
+}
+
+function paystackNotConfiguredError() {
+  return Object.assign(
+    new Error('Paystack not configured: set PAYSTACK_SECRET_KEY on the backend.'),
+    { status: 503 }
+  );
+}
+
+function validateCustomerId(v) {
+  const id = typeof v === 'string' ? v.trim() : '';
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+    throw badRequest('customerId is required (letters, numbers, . _ - ; max 64 chars).');
+  }
+  return id;
+}
+
+function validateEmail(v) {
+  const email = typeof v === 'string' ? v.trim() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    throw badRequest('A valid email is required.');
+  }
+  return email;
 }
 
 // ---------- pricing ----------
@@ -232,6 +311,17 @@ async function handleHealth(_req, res) {
       format: config.supplierApiFormat,
       configured: Boolean(config.supplierApiKey),
     },
+    paystack: { configured: Boolean(config.paystackSecretKey) },
+    crypto: {
+      configured: cryptoPayments.configured,
+      token: 'USDT',
+      networks: cryptoPayments.configuredNetworks(),
+    },
+    support: {
+      adminConfigured: Boolean(config.adminToken && config.adminToken.length >= 16),
+      categories: Object.keys(CATEGORIES),
+    },
+    telegramAlerts: { configured: notifier.enabled },
   });
 }
 
@@ -321,6 +411,231 @@ async function handleRefillOrder(_req, res, id) {
   sendJson(res, 200, rec);
 }
 
+// ---------- wallet / Paystack handlers ----------
+
+async function handleFundCard(req, res) {
+  const paystack = paystackOrNull();
+  if (!paystack) throw paystackNotConfiguredError();
+  const body = await readJsonBody(req);
+  const customerId = validateCustomerId(body.customerId);
+  const email = validateEmail(body.email);
+  const amountNgn = Number(body.amountNgn);
+  if (!Number.isFinite(amountNgn) || amountNgn < config.minFundNgn || amountNgn > config.maxFundNgn) {
+    throw badRequest(`amountNgn must be between ${config.minFundNgn} and ${config.maxFundNgn}.`);
+  }
+  const amountKobo = Math.round(amountNgn * 100);
+  const reference = 'ZRV-FUND-' + crypto.randomBytes(8).toString('hex').toUpperCase();
+  walletStore.setPaystackCustomer(customerId, email, null);
+  const init = await paystack.initializeTransaction({
+    email,
+    amountKobo,
+    reference,
+    metadata: { customerId, purpose: 'wallet_fund' },
+    callbackUrl: config.paystackCallbackUrl || undefined,
+    channels: ['card'],
+  });
+  sendJson(res, 201, {
+    reference,
+    authorizationUrl: init.authorization_url,
+    accessCode: init.access_code,
+    amountNgn: amountKobo / 100,
+    customerId,
+  });
+}
+
+async function handleFundVirtualAccount(req, res) {
+  const paystack = paystackOrNull();
+  if (!paystack) throw paystackNotConfiguredError();
+  const body = await readJsonBody(req);
+  const customerId = validateCustomerId(body.customerId);
+  const email = validateEmail(body.email);
+
+  const existing = walletStore.getWallet(customerId);
+  if (existing && existing.virtualAccount && existing.virtualAccount.accountNumber) {
+    return sendJson(res, 200, {
+      customerId, email, virtualAccount: existing.virtualAccount, existing: true,
+    });
+  }
+
+  let customerCode = existing && existing.paystackCustomerCode;
+  if (!customerCode) {
+    const customer = await paystack.createCustomer({
+      email,
+      firstName: typeof body.firstName === 'string' ? body.firstName.slice(0, 100) : undefined,
+      lastName: typeof body.lastName === 'string' ? body.lastName.slice(0, 100) : undefined,
+      phone: typeof body.phone === 'string' ? body.phone.slice(0, 30) : undefined,
+      metadata: { customerId },
+    });
+    customerCode = customer.customer_code;
+    walletStore.setPaystackCustomer(customerId, email, customerCode);
+  }
+
+  const dva = await paystack.createDedicatedVirtualAccount({
+    customerCode,
+    preferredBank: config.paystackDvaBank || undefined,
+  });
+  // DVA creation can be async: Paystack may return the account immediately or
+  // confirm later via dedicatedaccount.assign.success webhook.
+  const wallet = walletStore.setVirtualAccount(customerId, email, dva, customerCode);
+  sendJson(res, 201, {
+    customerId,
+    email,
+    virtualAccount: wallet.virtualAccount,
+    pending: !(wallet.virtualAccount && wallet.virtualAccount.accountNumber),
+    note: wallet.virtualAccount && wallet.virtualAccount.accountNumber
+      ? 'Transfer to this account number; wallet credits automatically.'
+      : 'Virtual account is being created; it will appear here once Paystack confirms.',
+  });
+}
+
+async function handleGetWallet(_req, res, customerId) {
+  const id = validateCustomerId(customerId);
+  sendJson(res, 200, publicWallet(walletStore.getWallet(id), id));
+}
+
+async function handlePaystackWebhook(req, res) {
+  // Signature is over the RAW body — read it before any JSON parsing.
+  const raw = await readBody(req);
+  if (!config.paystackSecretKey) throw paystackNotConfiguredError();
+  const signature = req.headers['x-paystack-signature'];
+  if (!verifyWebhookSignature(raw, signature, config.paystackSecretKey)) {
+    return sendError(res, 401, 'Invalid webhook signature.');
+  }
+  let payload;
+  try { payload = JSON.parse(raw); } catch { throw badRequest('Webhook body must be JSON.'); }
+  const event = payload.event || '';
+  const data = payload.data || {};
+
+  if (event === 'dedicatedaccount.assign.success') {
+    // Account number confirmed. No money moved yet — just store the mapping.
+    const customer = data.customer || {};
+    const state = walletStore.load();
+    const customerId = walletStore.findCustomerId(state, {
+      paystackCustomerCode: customer.customer_code,
+      email: customer.email,
+    });
+    if (customerId) {
+      walletStore.setVirtualAccount(customerId, customer.email, data, customer.customer_code);
+    }
+    return sendJson(res, 200, { received: true, event });
+  }
+
+  if (event === 'charge.success') {
+    const reference = data.reference;
+    if (!reference) return sendJson(res, 200, { received: true, ignored: 'no reference' });
+
+    // Double-check with Paystack before crediting (signature + verify).
+    // If verify is unreachable, 500 so Paystack retries the webhook.
+    const paystack = paystackOrNull();
+    const verified = await paystack.verifyTransaction(reference);
+    if (!verified || verified.status !== 'success') {
+      return sendJson(res, 200, { received: true, ignored: 'not successful' });
+    }
+    const amountKobo = Number(verified.amount ?? data.amount);
+    const customer = verified.customer || data.customer || {};
+    const metadata = verified.metadata || data.metadata || {};
+    const auth = verified.authorization || data.authorization || {};
+    const result = walletStore.credit({
+      customerId: metadata.customerId || null,
+      email: customer.email || null,
+      paystackCustomerCode: customer.customer_code || null,
+      accountNumber: auth.receiver_account_number || null,
+      amountKobo,
+      reference,
+      channel: verified.channel || data.channel || null,
+      event,
+    });
+    if (result.credited) {
+      await notifier.notify(
+        `💰 Zorva wallet funded: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
+        `by ${result.wallet.customerId} (${verified.channel || data.channel || 'paystack'}). ` +
+        `New balance ₦${(result.wallet.balanceKobo / 100).toLocaleString('en-NG')}. Ref ${reference}`
+      );
+    } else if (result.unclaimed) {
+      await notifier.notify(
+        `⚠️ Zorva: unclaimed Paystack credit ₦${(amountKobo / 100).toLocaleString('en-NG')} ref ${reference} — check wallets.json unclaimedCredits.`
+      );
+    }
+    return sendJson(res, 200, {
+      received: true, credited: result.credited, duplicate: Boolean(result.duplicate),
+    });
+  }
+
+  // Any other event: acknowledge so Paystack stops retrying.
+  return sendJson(res, 200, { received: true, ignored: event || 'unknown' });
+}
+
+// ---------- crypto (USDT BEP-20) handlers ----------
+
+async function handleFundCrypto(req, res) {
+  const body = await readJsonBody(req);
+  const customerId = validateCustomerId(body.customerId);
+  const email = body.email ? validateEmail(body.email) : null;
+  const invoice = cryptoPayments.createInvoice({
+    customerId, email, amountUsd: body.amountUsd, amountNgn: body.amountNgn,
+    network: body.network || body.chain,
+  });
+  sendJson(res, 201, invoice);
+}
+
+async function handleGetCryptoInvoice(_req, res, id) {
+  const invoice = cryptoPayments.getInvoice(id);
+  if (!invoice) throw Object.assign(new Error(`Crypto invoice ${id} not found.`), { status: 404 });
+  sendJson(res, 200, invoice);
+}
+
+// ---------- support handlers ----------
+
+async function handleCreateTicket(req, res) {
+  const body = await readJsonBody(req);
+  const ticket = await supportTickets.createTicket(body);
+  sendJson(res, 201, ticket);
+}
+
+async function handleGetTicket(_req, res, id, url) {
+  const ticket = supportTickets.getTicketForCustomer(id, url.searchParams.get('email'));
+  if (!ticket) throw Object.assign(new Error('Ticket not found for that id + email.'), { status: 404 });
+  sendJson(res, 200, ticket);
+}
+
+// Fail closed: no ADMIN_TOKEN configured -> 503, wrong token -> 401.
+// Token via Authorization: Bearer <token> or X-Admin-Token header.
+function requireAdmin(req) {
+  if (!config.adminToken || config.adminToken.length < 16) {
+    throw Object.assign(
+      new Error('Admin endpoints disabled: set ADMIN_TOKEN (min 16 chars) on the backend.'),
+      { status: 503 });
+  }
+  const auth = req.headers.authorization || '';
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7) : req.headers['x-admin-token'];
+  if (!isAdminToken(provided, config.adminToken)) {
+    throw Object.assign(new Error('Invalid admin token.'), { status: 401 });
+  }
+}
+
+async function handleAdminListTickets(req, res, url) {
+  requireAdmin(req);
+  sendJson(res, 200, supportTickets.adminList({
+    status: url.searchParams.get('status') || undefined,
+    category: url.searchParams.get('category') || undefined,
+    limit: url.searchParams.get('limit') || undefined,
+    offset: url.searchParams.get('offset') || undefined,
+  }));
+}
+
+async function handleAdminGetTicket(req, res, id) {
+  requireAdmin(req);
+  const ticket = supportTickets.adminGet(id);
+  if (!ticket) throw Object.assign(new Error(`Ticket ${id} not found.`), { status: 404 });
+  sendJson(res, 200, ticket);
+}
+
+async function handleAdminUpdateTicket(req, res, id) {
+  requireAdmin(req);
+  const body = await readJsonBody(req);
+  sendJson(res, 200, await supportTickets.adminUpdate(id, body));
+}
+
 // ---------- router ----------
 
 const server = http.createServer(async (req, res) => {
@@ -340,6 +655,11 @@ const server = http.createServer(async (req, res) => {
           'GET /api/health', 'GET /api/services', 'GET /api/balance',
           'POST /api/orders', 'GET /api/orders/:id',
           'POST /api/orders/:id/cancel', 'POST /api/orders/:id/refill',
+          'POST /api/wallet/fund/card', 'POST /api/wallet/fund/virtual-account',
+          'POST /api/wallet/fund/crypto', 'GET /api/wallet/fund/crypto/:id',
+          'GET /api/wallet/:customerId', 'POST /api/paystack/webhook',
+          'POST /api/support/tickets', 'GET /api/support/tickets/:id?email=',
+          'GET /api/admin/support/tickets', 'PATCH /api/admin/support/tickets/:id',
         ],
       });
     }
@@ -350,6 +670,36 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/services') { await handleServices(req, res); return; }
     if (req.method === 'GET' && p === '/api/balance') { await handleBalance(req, res); return; }
     if (req.method === 'POST' && p === '/api/orders') { await handleCreateOrder(req, res); return; }
+    if (req.method === 'POST' && p === '/api/wallet/fund/card') { await handleFundCard(req, res); return; }
+    if (req.method === 'POST' && p === '/api/wallet/fund/virtual-account') { await handleFundVirtualAccount(req, res); return; }
+    if (req.method === 'POST' && p === '/api/paystack/webhook') { await handlePaystackWebhook(req, res); return; }
+    if (req.method === 'POST' && p === '/api/wallet/fund/crypto') { await handleFundCrypto(req, res); return; }
+    const cryptoMatch = p.match(/^\/api\/wallet\/fund\/crypto\/([^/]+)$/);
+    if (cryptoMatch && req.method === 'GET') {
+      await handleGetCryptoInvoice(req, res, decodeURIComponent(cryptoMatch[1]));
+      return;
+    }
+    if (req.method === 'POST' && p === '/api/support/tickets') { await handleCreateTicket(req, res); return; }
+    const ticketMatch = p.match(/^\/api\/support\/tickets\/([^/]+)$/);
+    if (ticketMatch && req.method === 'GET') {
+      await handleGetTicket(req, res, decodeURIComponent(ticketMatch[1]), url);
+      return;
+    }
+    if (req.method === 'GET' && p === '/api/admin/support/tickets') { await handleAdminListTickets(req, res, url); return; }
+    const adminTicketMatch = p.match(/^\/api\/admin\/support\/tickets\/([^/]+)$/);
+    if (adminTicketMatch && req.method === 'GET') {
+      await handleAdminGetTicket(req, res, decodeURIComponent(adminTicketMatch[1]));
+      return;
+    }
+    if (adminTicketMatch && req.method === 'PATCH') {
+      await handleAdminUpdateTicket(req, res, decodeURIComponent(adminTicketMatch[1]));
+      return;
+    }
+    const walletMatch = p.match(/^\/api\/wallet\/([^/]+)$/);
+    if (walletMatch && req.method === 'GET') {
+      await handleGetWallet(req, res, decodeURIComponent(walletMatch[1]));
+      return;
+    }
 
     const orderMatch = p.match(/^\/api\/orders\/([^/]+)(?:\/(cancel|refill))?$/);
     if (orderMatch) {
@@ -373,4 +723,7 @@ server.listen(config.port, '127.0.0.1', () => {
   console.log(`[backend] listening on http://127.0.0.1:${config.port}`);
   console.log(`[backend] supplier: ${config.supplierName} (${config.supplierApiUrl}, format=${config.supplierApiFormat})`);
   console.log(`[backend] supplier API key configured: ${config.supplierApiKey ? 'yes' : 'NO — set SUPPLIER_API_KEY'}`);
+  console.log(`[backend] paystack configured: ${config.paystackSecretKey ? 'yes' : 'NO — set PAYSTACK_SECRET_KEY'}`);
+  console.log(`[backend] telegram alerts: ${notifier.enabled ? 'on' : 'off'}`);
+  cryptoPayments.startPoller();
 });
