@@ -43,9 +43,9 @@ const config = {
   // How long a synced supplier catalogue is reused before re-fetching.
   servicesCacheTtlMs: envInt('SERVICES_CACHE_TTL_MS', 10 * 60 * 1000),
 
-  // Which origins may call this backend from the browser. '*' while testing;
-  // set to the panel site's origin in production.
-  corsOrigin: process.env.CORS_ORIGIN || '*',
+  // Browser origins allowed to call this backend (comma-separated).
+  // Defaults to the live Zorva origins; never '*' in production.
+  corsOrigin: process.env.CORS_ORIGIN || 'https://zorvahub.org,https://www.zorvahub.org',
 
   // Paystack (wallet funding: card checkout + dedicated virtual account).
   // Secret key ONLY from the environment. Never hardcode, commit, or log it.

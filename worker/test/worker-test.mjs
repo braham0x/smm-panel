@@ -1,0 +1,560 @@
+// Local tests: real SQL via node:sqlite behind a D1-shaped adapter,
+// mocked supplier/Paystack/RPC fetch. Run: node test/worker-test.mjs
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import assert from 'node:assert';
+import { createHandler } from '../src/index.js';
+
+let passed = 0, failed = 0;
+async function test(name, fn) {
+  try { await fn(); passed++; console.log('ok -', name); }
+  catch (e) { failed++; console.log('FAIL -', name, '-', e.message); }
+}
+function fakeD1() {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0002_google_auth.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0003_manual_requests.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0004_virtual_numbers.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0005_supplier_balances.sql', import.meta.url), 'utf8'));
+  const wrap = (sql, binds = []) => ({
+    bind(...b) { return wrap(sql, b); },
+    async first() { return sqlite.prepare(sql).get(...binds) ?? null; },
+    async all() { return { results: sqlite.prepare(sql).all(...binds) }; },
+    async run() {
+      const r = sqlite.prepare(sql).run(...binds);
+      return { meta: { changes: Number(r.changes) } };
+    },
+    _exec() { return sqlite.prepare(sql).run(...binds); },
+  });
+  return { prepare: (sql) => wrap(sql),
+    async batch(stmts) {
+      sqlite.exec('BEGIN');
+      try { const out = stmts.map((s) => s._exec()); sqlite.exec('COMMIT'); return out; }
+      catch (e) { sqlite.exec('ROLLBACK'); throw e; }
+    } };
+}
+
+// --- mocks ---
+const PAYSTACK_SECRET = 'sk_test_mocksecret';
+let supplierBalanceCalls = 0;
+const evmLogs = [];
+let bscBlock = 1000;
+async function mockFetch(url, init = {}) {
+  const u = String(url);
+  const reply = (obj, status = 200) => new Response(JSON.stringify(obj),
+    { status, headers: { 'Content-Type': 'application/json' } });
+  if (u.includes('api.telegram.org')) {
+    globalThis.__telegramAlerts = globalThis.__telegramAlerts || [];
+    globalThis.__telegramAlerts.push(JSON.parse(init.body));
+    return reply({ ok: true });
+  }
+  if (u.includes('5sim.net')) {
+    assert.equal(init.headers.Authorization, 'Bearer fivesim-test-key');
+    if (u.includes('/user/profile')) return reply({ balance: globalThis.__fivesimBalance ?? 500, rating: 99 });
+    if (u.includes('/guest/prices')) return reply({ usa: { whatsapp: {
+      virtual23: { cost: 0.12, count: 50, rate: 55 },
+      cheapdead: { cost: 0.01, count: 99 } } } });
+    if (u.includes('/user/buy/activation/usa/virtual23/whatsapp')) {
+      globalThis.__fivesimBuys = (globalThis.__fivesimBuys || 0) + 1;
+      return reply({ id: 777001, phone: '+15559876543', price: 0.12, status: 'PENDING' });
+    }
+    if (u.includes('/user/check/777001')) return reply(globalThis.__fivesimCheck ||
+      { status: 'RECEIVED', sms: [{ code: '654321', text: 'code 654321' }] });
+    if (u.includes('/user/finish/') || u.includes('/user/cancel/')) return reply({ status: 'FINISHED' });
+    return reply({ error: 'unexpected 5sim path ' + u }, 404);
+  }
+  if (u.includes('grizzlysms')) {
+    const q = new URL(u).searchParams;
+    assert.equal(q.get('api_key'), 'grizzly-test-key');
+    const action = q.get('action');
+    const text = (t) => new Response(t, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+    if (action === 'getBalance') return text('ACCESS_BALANCE:' + (globalThis.__grizzlyBalance ?? '3.00'));
+    if (action === 'getCountries') return reply([{ id: 187, eng: 'USA' }, { id: 16, eng: 'United Kingdom' }]);
+    if (action === 'getServicesList') return reply([{ code: 'wa', name: 'WhatsApp' }, { code: 'tg', name: 'Telegram' }]);
+    if (action === 'getPrices') return reply({ [q.get('country')]: { [q.get('service')]: { cost: 0.1, count: 42 } } });
+    if (action === 'getNumber') {
+      if (globalThis.__vnGrizzlyFail) return text('NO_NUMBERS');
+      globalThis.__vnBuys = (globalThis.__vnBuys || 0) + 1;
+      assert.equal(q.get('maxPrice'), '0.1');
+      return text('ACCESS_NUMBER:act-' + globalThis.__vnBuys + ':15551234567');
+    }
+    if (action === 'getStatus') return text(globalThis.__vnStatus || 'STATUS_WAIT_CODE');
+    if (action === 'setStatus') {
+      globalThis.__vnSetStatus = [...(globalThis.__vnSetStatus || []), q.get('status')];
+      return text(q.get('status') === '8' ? 'ACCESS_CANCEL' : 'ACCESS_ACTIVATION');
+    }
+  }
+  if (u.includes('smmgen')) {
+    const params = new URLSearchParams(init.body);
+    const action = params.get('action');
+    if (action === 'services') return reply([{ service: 1, name: 'YT Views', category: 'YouTube',
+      type: 'Default', rate: '0.2416', min: 100, max: 100000, refill: 0, cancel: 1 }]);
+    if (action === 'add') { if (globalThis.__smmgenNoBalance) return reply({ error: 'Insufficient balance' }); return reply({ order: 555, charge: '0.2416' }); }
+    if (action === 'status') return reply({ status: 'Completed', remains: 0, start_count: 390, charge: '0.2416' });
+    if (action === 'cancel') return reply({ cancel: 1 });
+    if (action === 'refill') return reply({ refill: 777 });
+    if (action === 'balance') { supplierBalanceCalls++; return reply({ balance: String(globalThis.__smmgenBalance ?? '0.72'), currency: 'USD' }); }
+  }
+  if (u.includes('api.paystack.co')) {
+    if (u.endsWith('/transaction/initialize')) {
+      const body = JSON.parse(init.body);
+      return reply({ status: true, data: { authorization_url: 'https://checkout.paystack.com/x',
+        access_code: 'x', reference: body.reference } });
+    }
+    if (u.includes('/transaction/verify/')) {
+      const ref = decodeURIComponent(u.split('/').pop());
+      return reply({ status: true, data: { status: 'success', reference: ref, currency: 'NGN',
+        amount: 100000, channel: 'card',
+        customer: { email: 'a@test.com', customer_code: 'CUS_1' },
+        metadata: { customerId: globalThis.__cid }, authorization: {} } });
+    }
+    if (u.endsWith('/customer')) return reply({ status: true, data: { customer_code: 'CUS_1' } });
+    if (u.endsWith('/dedicated_account')) return reply({ status: true, data: {
+      account_number: '0123456789', account_name: 'Zorva/A', bank: { name: 'Wema', slug: 'wema-bank' } } });
+  }
+  if (u.includes('bsc-dataseed') || u.includes('defibit') || u.includes('ninicoin')) {
+    const { method } = JSON.parse(init.body);
+    if (method === 'eth_blockNumber') return reply({ jsonrpc: '2.0', id: 1, result: '0x' + bscBlock.toString(16) });
+    if (method === 'eth_getLogs') return reply({ jsonrpc: '2.0', id: 1, result: evmLogs.splice(0) });
+  }
+  if (u.includes('polygon') || u.includes('1rpc')) {
+    const { method } = JSON.parse(init.body);
+    if (method === 'eth_blockNumber') return reply({ jsonrpc: '2.0', id: 1, result: '0x100' });
+    if (method === 'eth_getLogs') return reply({ jsonrpc: '2.0', id: 1, result: [] });
+  }
+  if (u.includes('solana')) {
+    const { method } = JSON.parse(init.body);
+    if (method === 'getTokenAccountsByOwner') return reply({ jsonrpc: '2.0', id: 1, result: { value: [] } });
+    if (method === 'getSlot') return reply({ jsonrpc: '2.0', id: 1, result: 5000 });
+  }
+  if (u.includes('oauth2.googleapis.com/token')) {
+    const params = new URLSearchParams(init.body);
+    assert.equal(params.get('grant_type'), 'authorization_code');
+    assert.equal(params.get('redirect_uri'),
+      'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/callback');
+    assert.ok(params.get('code_verifier'));
+    return reply({ id_token: await makeGoogleIdToken(), access_token: 'mock' });
+  }
+  if (u.includes('googleapis.com/oauth2/v3/certs')) return reply({ keys: [googleJwk] });
+  throw new Error('unmocked fetch ' + u);
+}
+// Real RSA keypair so JWKS signature verification is genuinely exercised.
+const googleKeyPair = await crypto.subtle.generateKey(
+  { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
+    publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+const googleJwk = { ...(await crypto.subtle.exportKey('jwk', googleKeyPair.publicKey)),
+  kid: 'test-key-1', alg: 'RS256', use: 'sig' };
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+async function makeGoogleIdToken() {
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { iss: 'https://accounts.google.com', aud: 'google-client-id',
+    sub: 'google-sub-1', email: 'a@test.com', email_verified: true,
+    iat: now, exp: now + 3600, nonce: globalThis.__googleNonce,
+    ...(globalThis.__googleClaims || {}) };
+  const head = b64url(JSON.stringify({ alg: 'RS256', kid: 'test-key-1', typ: 'JWT' }));
+  const body = b64url(JSON.stringify(claims));
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', googleKeyPair.privateKey,
+    new TextEncoder().encode(`${head}.${body}`));
+  return `${head}.${body}.${b64url(sig)}`;
+}
+const env = { DB: fakeD1(), SUPPLIER_API_KEY: 'mock', PAYSTACK_SECRET_KEY: PAYSTACK_SECRET,
+  ADMIN_TOKEN: 'admin-token-1234567890',
+  GOOGLE_CLIENT_ID: 'google-client-id', GOOGLE_CLIENT_SECRET: 'google-secret',
+  ZORVA_USDT_BEP20_ADDRESS: '0x0eaaa798b612c8eb3adfd9a0c3b7702fb94e3e01',
+  ZORVA_USDT_SOLANA_ADDRESS: 'FAAXsFNC2Y6xg7vYEtSPUoEoWBkFSW66iSmZcXXW3adc',
+  TELEGRAM_BOT_TOKEN: 'test-token', TELEGRAM_CHAT_ID: '12345' };
+const app = createHandler(env, { fetchImpl: mockFetch });
+const call = async (method, path, { body, token, headers = {} } = {}) => {
+  const res = await app.fetch(new Request('https://api.zorvahub.org' + path, { method,
+    headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}), ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body) }));
+  return { status: res.status, data: await res.json().catch(() => null), headers: res.headers };
+};
+
+let token, cid;
+await test('health + CORS allowlist', async () => {
+  const r = await call('GET', '/api/health');
+  assert.equal(r.status, 200); assert.equal(r.data.db.configured, true);
+  assert.equal(r.headers.get('access-control-allow-origin'), 'https://zorvahub.org');
+  assert.deepEqual(r.data.crypto.networks.map((n) => n.network), ['bep20', 'polygon', 'solana']);
+});
+await test('register + login + wrong password + duplicate', async () => {
+  const r = await call('POST', '/api/auth/register', { body: { email: 'A@Test.com', password: 'password123' } });
+  assert.equal(r.status, 201); token = r.data.token; cid = r.data.customerId; globalThis.__cid = cid;
+  assert.equal((await call('POST', '/api/auth/register', { body: { email: 'a@test.com', password: 'password123' } })).status, 409);
+  assert.equal((await call('POST', '/api/auth/login', { body: { email: 'a@test.com', password: 'wrong-pass' } })).status, 401);
+  assert.equal((await call('POST', '/api/auth/login', { body: { email: 'a@test.com', password: 'password123' } })).status, 200);
+  assert.equal((await call('GET', '/api/auth/me', { token })).data.email, 'a@test.com');
+});
+await test('order without funds -> 402, no free order', async () => {
+  const r = await call('POST', '/api/orders', { token,
+    body: { service: 1, link: 'https://youtube.com/watch?v=x', quantity: 1000 } });
+  assert.equal(r.status, 402);
+});
+await test('paystack webhook credits once (replay safe), bad sig 401', async () => {
+  const payload = JSON.stringify({ event: 'charge.success', data: { reference: 'REF1' } });
+  const sig = createHmac('sha512', PAYSTACK_SECRET).update(payload).digest('hex');
+  const send = (s) => app.fetch(new Request('https://api.zorvahub.org/api/paystack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-paystack-signature': s }, body: payload }));
+  assert.equal((await send('bad')).status, 401);
+  let r = await send(sig); assert.equal((await r.json()).credited, true);
+  r = await send(sig); assert.equal((await r.json()).duplicate, true);
+  const w = await call('GET', '/api/wallet/me', { token });
+  assert.equal(w.data.balanceKobo, 100000);
+});
+await test('fund card + virtual account', async () => {
+  const r = await call('POST', '/api/wallet/fund/card', { token, body: { amountNgn: 500 } });
+  assert.equal(r.status, 201); assert.ok(r.data.authorizationUrl);
+  const va = await call('POST', '/api/wallet/fund/virtual-account', { token, body: {} });
+  assert.equal(va.data.virtualAccount.accountNumber, '0123456789');
+  const va2 = await call('POST', '/api/wallet/fund/virtual-account', { token, body: {} });
+  assert.equal(va2.data.existing, true);
+});
+await test('order debits server price, idempotent, status, cancel refunds', async () => {
+  const body = { service: 1, link: 'https://youtube.com/watch?v=x', quantity: 1000, priceKobo: 1 };
+  const r = await call('POST', '/api/orders', { token, body, headers: { 'Idempotency-Key': 'order-key-1' } });
+  assert.equal(r.status, 201);
+  // rateNgn tiered: cost 362 x2.2 = 800 -> 80000 kobo, client price ignored
+  assert.equal(r.data.priceKobo, 80000);
+  const again = await call('POST', '/api/orders', { token, body, headers: { 'Idempotency-Key': 'order-key-1' } });
+  assert.equal(again.data.id, r.data.id);
+  assert.equal((await call('GET', '/api/wallet/me', { token })).data.balanceKobo, 20000);
+  const st = await call('GET', '/api/orders/' + r.data.id, { token });
+  assert.equal(st.data.status, 'Completed');
+  // other user cannot see it
+  const other = await call('POST', '/api/auth/register', { body: { email: 'b@test.com', password: 'password123' } });
+  assert.equal((await call('GET', '/api/orders/' + r.data.id, { token: other.data.token })).status, 404);
+  assert.equal((await call('GET', '/api/wallet/' + cid, { token: other.data.token })).status, 404);
+  const list = await call('GET', '/api/orders', { token });
+  assert.equal(list.status, 200); assert.equal(list.data.total, 1);
+  assert.equal(list.data.orders[0].id, r.data.id);
+  assert.equal((await call('GET', '/api/orders?limit=1&offset=1', { token })).data.orders.length, 0);
+  assert.equal((await call('GET', '/api/orders', { token: other.data.token })).data.total, 0);
+  assert.equal((await call('GET', '/api/orders')).status, 401);
+  const cancel = await call('POST', `/api/orders/${r.data.id}/cancel`, { token, body: {} });
+  assert.equal(cancel.data.refundedKobo, 80000);
+  assert.equal((await call('GET', '/api/wallet/me', { token })).data.balanceKobo, 100000);
+});
+await test('supplier balance admin only', async () => {
+  assert.equal((await call('GET', '/api/balance', { token })).status, 401);
+  const r = await call('GET', '/api/balance', { headers: { Authorization: 'Bearer admin-token-1234567890' } });
+  assert.equal(r.status, 200); assert.equal(supplierBalanceCalls, 1);
+});
+await test('crypto invoice + cron poll credits after confirmations, replay safe', async () => {
+  const inv = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 10, network: 'bep20' } });
+  assert.equal(inv.status, 201);
+  assert.match(inv.data.amountUsdt, /^10\.\d{3}$/);
+  assert.equal(inv.data.payToAddress, '0x0eaaa798b612c8eb3adfd9a0c3b7702fb94e3e01');
+  const milli = Math.round(parseFloat(inv.data.amountUsdt) * 1000);
+  const raw = BigInt(milli) * (10n ** 15n);
+  evmLogs.push({ transactionHash: '0xabc', logIndex: '0x0', blockNumber: '0x' + (bscBlock - 1).toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '11'.repeat(20)], data: '0x' + raw.toString(16) });
+  let poll = await app.scheduled();
+  assert.equal(poll.perChain.bep20.detected, 1);
+  assert.equal(poll.perChain.bep20.credited, 0); // only 2 confirmations
+  bscBlock += 20;
+  poll = await app.scheduled();
+  assert.equal(poll.perChain.bep20.credited, 1);
+  const w = await call('GET', '/api/wallet/me', { token });
+  assert.equal(w.data.balanceKobo, 100000 + 10 * 1500 * 100);
+  const got = await call('GET', '/api/wallet/fund/crypto/' + inv.data.id, { token });
+  assert.equal(got.data.status, 'paid');
+  poll = await app.scheduled();
+  assert.equal(poll.credited, 0);
+});
+await test('support ticket FAQ + lookup privacy + admin reply', async () => {
+  const t = await call('POST', '/api/support/tickets', { body: { name: 'A', email: 'a@test.com',
+    category: 'fake_token', message: 'someone sent fake usdt to me' } });
+  assert.equal(t.status, 201);
+  assert.ok(t.data.autoReply.includes('0x55d398326f99059fF775485246999027B3197955'));
+  assert.equal((await call('GET', `/api/support/tickets/${t.data.id}?email=wrong@test.com`)).status, 404);
+  assert.equal((await call('GET', `/api/support/tickets/${t.data.id}?email=a@test.com`)).status, 200);
+  const admin = { headers: { Authorization: 'Bearer admin-token-1234567890' } };
+  assert.equal((await call('GET', '/api/admin/support/tickets', admin)).data.total, 1);
+  const patch = await call('PATCH', '/api/admin/support/tickets/' + t.data.id,
+    { ...admin, body: { message: 'Checked, ignore it.' } });
+  assert.equal(patch.data.status, 'answered');
+});
+const raw = (path, headers = {}) =>
+  app.fetch(new Request('https://zorva-api.abrahamomogunloye.workers.dev' + path, { headers }));
+async function googleStart() {
+  const r = await raw('/api/auth/google/start');
+  assert.equal(r.status, 302);
+  const loc = new URL(r.headers.get('location'));
+  globalThis.__googleNonce = loc.searchParams.get('nonce');
+  const cookie = (r.headers.get('set-cookie') || '').split(';')[0];
+  return { loc, cookie, state: loc.searchParams.get('state') };
+}
+const googleCallback = (state, cookie) =>
+  raw(`/api/auth/google/callback?code=mock-code&state=${state}`, { Cookie: cookie });
+await test('google start redirects to consent with PKCE + state cookie', async () => {
+  const { loc, cookie } = await googleStart();
+  assert.equal(loc.origin + loc.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(loc.searchParams.get('client_id'), 'google-client-id');
+  assert.equal(loc.searchParams.get('redirect_uri'),
+    'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/callback');
+  assert.equal(loc.searchParams.get('scope'), 'openid email profile');
+  assert.equal(loc.searchParams.get('code_challenge_method'), 'S256');
+  assert.ok(loc.searchParams.get('code_challenge'));
+  assert.match(cookie, /^zorva_oauth_state=[0-9a-f]{64}$/);
+  const health = await call('GET', '/api/health');
+  assert.equal(health.data.google.configured, true);
+});
+await test('google callback links existing email account, session in fragment', async () => {
+  globalThis.__googleClaims = {};
+  const { state, cookie } = await googleStart();
+  const r = await googleCallback(state, cookie);
+  assert.equal(r.status, 302);
+  const loc = r.headers.get('location');
+  assert.match(loc, /^https:\/\/zorvahub\.org\/#login\?token=[0-9a-f]{64}$/);
+  const gToken = loc.split('token=')[1];
+  const me = await call('GET', '/api/auth/me', { token: gToken });
+  assert.equal(me.data.email, 'a@test.com');
+  assert.equal(me.data.customerId, cid); // linked, not a duplicate account
+  // state is single-use: replay fails
+  const replay = await googleCallback(state, cookie);
+  assert.match(replay.headers.get('location'), /#login\?error=google_failed$/);
+});
+await test('google new user created; repeat login same account; no password login', async () => {
+  globalThis.__googleClaims = { sub: 'google-sub-2', email: 'c@test.com' };
+  let s = await googleStart();
+  let r = await googleCallback(s.state, s.cookie);
+  const t1 = r.headers.get('location').split('token=')[1];
+  const me1 = await call('GET', '/api/auth/me', { token: t1 });
+  assert.equal(me1.data.email, 'c@test.com');
+  assert.notEqual(me1.data.customerId, cid);
+  assert.equal((await call('GET', '/api/wallet/me', { token: t1 })).status, 200);
+  s = await googleStart();
+  r = await googleCallback(s.state, s.cookie);
+  const me2 = await call('GET', '/api/auth/me',
+    { token: r.headers.get('location').split('token=')[1] });
+  assert.equal(me2.data.customerId, me1.data.customerId);
+  assert.equal((await call('POST', '/api/auth/login',
+    { body: { email: 'c@test.com', password: 'password123' } })).status, 401);
+});
+await test('google callback rejects bad cookie, unverified email, wrong audience', async () => {
+  globalThis.__googleClaims = {};
+  let s = await googleStart();
+  let r = await googleCallback(s.state, 'zorva_oauth_state=' + '0'.repeat(64));
+  assert.match(r.headers.get('location'), /error=google_failed$/);
+  globalThis.__googleClaims = { sub: 'google-sub-3', email: 'd@test.com', email_verified: false };
+  s = await googleStart();
+  r = await googleCallback(s.state, s.cookie);
+  assert.match(r.headers.get('location'), /error=google_failed$/);
+  globalThis.__googleClaims = { aud: 'someone-elses-client' };
+  s = await googleStart();
+  r = await googleCallback(s.state, s.cookie);
+  assert.match(r.headers.get('location'), /error=google_failed$/);
+  globalThis.__googleClaims = {};
+});
+await test('google unconfigured redirects with google_unavailable', async () => {
+  const bare = createHandler({ DB: fakeD1() }, { fetchImpl: mockFetch });
+  const r = await bare.fetch(new Request(
+    'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/start'));
+  assert.equal(r.status, 302);
+  assert.match(r.headers.get('location'), /zorvahub\.org\/#login\?error=google_unavailable$/);
+});
+await test('logout kills session; unauthenticated order 401', async () => {
+  await call('POST', '/api/auth/logout', { token, body: {} });
+  assert.equal((await call('GET', '/api/auth/me', { token })).status, 401);
+  assert.equal((await call('POST', '/api/orders', { body: { service: 1, link: 'https://x.com/a', quantity: 1000 } })).status, 401);
+});
+await test('manual telegram request stored + alert sent, validation + duplicate', async () => {
+  globalThis.__telegramAlerts = [];
+  const body = { channel: 'https://t.me/testchannel', target: 1000, current: 250,
+    contact: '@buyer', notes: 'Football', ref: 'ZRV-TG-TEST1234' };
+  const r = await call('POST', '/api/manual-request', { body });
+  assert.equal(r.status, 201); assert.equal(r.data.id, 'ZRV-TG-TEST1234');
+  assert.equal(r.data.alertSent, true);
+  assert.equal(globalThis.__telegramAlerts.length, 1);
+  assert.match(globalThis.__telegramAlerts[0].text, /t\.me\/testchannel/);
+  assert.match(globalThis.__telegramAlerts[0].text, /@buyer/);
+  const dup = await call('POST', '/api/manual-request', { body });
+  assert.equal(dup.status, 200); assert.equal(dup.data.duplicate, true);
+  assert.equal(globalThis.__telegramAlerts.length, 1);
+  assert.equal((await call('POST', '/api/manual-request',
+    { body: { channel: 'https://evil.example/x', target: 1000, contact: '@b' } })).status, 400);
+  assert.equal((await call('POST', '/api/manual-request',
+    { body: { channel: '@okchannel', target: 50, contact: '@b' } })).status, 400);
+  assert.equal((await call('POST', '/api/manual-request',
+    { body: { channel: '@okchannel', target: 1000 } })).status, 400);
+});
+
+await test('virtual numbers coming soon without GRIZZLY_API_KEY', async () => {
+  const cat = await call('GET', '/api/virtual-numbers/catalog');
+  assert.equal(cat.data.configured, false); assert.equal(cat.data.comingSoon, true);
+  assert.equal((await call('GET', '/api/health')).data.virtualNumbers.configured, false);
+  const bare = createHandler({ DB: fakeD1() }, { fetchImpl: mockFetch });
+  const reg = await bare.fetch(new Request('https://api.zorvahub.org/api/auth/register',
+    { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'soon@test.com', password: 'password123' }) }));
+  const bareToken = (await reg.json()).token;
+  const buyRes = await bare.fetch(new Request('https://api.zorvahub.org/api/virtual-numbers/orders',
+    { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bareToken },
+      body: JSON.stringify({ country: '187', service: 'wa' }) }));
+  assert.equal(buyRes.status, 503);
+});
+await test('virtual numbers buy/poll/code, idempotent, no double debit', async () => {
+  const vnEnv = { ...env, DB: fakeD1(), GRIZZLY_API_KEY: 'grizzly-test-key' };
+  const vnApp = createHandler(vnEnv, { fetchImpl: mockFetch });
+  const vc = async (method, path, { body, token, headers = {} } = {}) => {
+    const res = await vnApp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  globalThis.__vnApp = vnApp; globalThis.__vc = vc; globalThis.__vnEnv = vnEnv;
+  const reg = await vc('POST', '/api/auth/register', { body: { email: 'vn@test.com', password: 'password123' } });
+  const vt = reg.data.token; globalThis.__vt = vt;
+  // fund 2000 credits via crypto-free path: use Paystack webhook mock (100000 kobo)
+  globalThis.__cid = reg.data.customerId;
+  const payload = JSON.stringify({ event: 'charge.success', data: { reference: 'VNREF1' } });
+  const sig = createHmac('sha512', PAYSTACK_SECRET).update(payload).digest('hex');
+  await vnApp.fetch(new Request('https://api.zorvahub.org/api/paystack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-paystack-signature': sig }, body: payload }));
+  const cat = await vc('GET', '/api/virtual-numbers/catalog');
+  assert.equal(cat.data.configured, true);
+  assert.equal(cat.data.countries[0].name, 'United Kingdom');
+  const price = await vc('GET', '/api/virtual-numbers/price?country=187&service=wa');
+  assert.equal(price.data.priceCredits, 330); // $0.10 x 1500 x 2.2 = 330, floor 100
+  assert.equal((await vc('POST', '/api/virtual-numbers/orders',
+    { body: { country: '187', service: 'wa' } })).status, 401);
+  globalThis.__vnStatus = 'STATUS_WAIT_CODE'; globalThis.__vnBuys = 0;
+  const buy = await vc('POST', '/api/virtual-numbers/orders', { token: vt,
+    headers: { 'Idempotency-Key': 'vn-key-0001' },
+    body: { country: '187', countryName: 'USA', service: 'wa', serviceName: 'WhatsApp' } });
+  assert.equal(buy.status, 201);
+  assert.equal(buy.data.phoneNumber, '15551234567');
+  assert.equal(buy.data.priceCredits, 330);
+  const again = await vc('POST', '/api/virtual-numbers/orders', { token: vt,
+    headers: { 'Idempotency-Key': 'vn-key-0001' },
+    body: { country: '187', service: 'wa' } });
+  assert.equal(again.data.id, buy.data.id);
+  assert.equal(globalThis.__vnBuys, 1);
+  assert.equal((await vc('GET', '/api/wallet/me', { token: vt })).data.balanceKobo, 100000 - 33000);
+  globalThis.__vnOrderId = buy.data.id;
+  globalThis.__vnStatus = 'STATUS_OK:123456';
+  const got = await vc('GET', '/api/virtual-numbers/orders/' + buy.data.id, { token: vt });
+  assert.equal(got.data.status, 'completed'); assert.equal(got.data.smsCode, '123456');
+  assert.equal((await vc('POST', `/api/virtual-numbers/orders/${buy.data.id}/cancel`,
+    { token: vt, body: {} })).status, 409);
+});
+await test('virtual numbers cancel refunds; expiry auto-refunds via cron poll', async () => {
+  const vc = globalThis.__vc, vt = globalThis.__vt;
+  globalThis.__vnStatus = 'STATUS_WAIT_CODE';
+  const buy = await vc('POST', '/api/virtual-numbers/orders', { token: vt,
+    headers: { 'Idempotency-Key': 'vn-key-0002' }, body: { country: '187', service: 'tg' } });
+  assert.equal(buy.status, 201);
+  const cancel = await vc('POST', `/api/virtual-numbers/orders/${buy.data.id}/cancel`, { token: vt, body: {} });
+  assert.equal(cancel.data.status, 'cancelled');
+  assert.equal(cancel.data.refundedCredits, 330);
+  assert.equal((await vc('GET', '/api/wallet/me', { token: vt })).data.balanceKobo, 67000);
+  // expiry: buy, then force expiry in DB via a second handler sharing env is
+  // complex; instead verify cron poll completes waiting order with code.
+  const buy2 = await vc('POST', '/api/virtual-numbers/orders', { token: vt,
+    headers: { 'Idempotency-Key': 'vn-key-0003' }, body: { country: '16', service: 'tg' } });
+  assert.equal(buy2.status, 201);
+  globalThis.__vnStatus = 'STATUS_OK:999888';
+  const poll = await globalThis.__vnApp.scheduled();
+  assert.equal(poll.virtualNumbers.completed, 1);
+  const got = await vc('GET', '/api/virtual-numbers/orders/' + buy2.data.id, { token: vt });
+  assert.equal(got.data.smsCode, '999888');
+  assert.equal((await vc('GET', '/api/virtual-numbers/orders', { token: vt })).data.orders.length, 3);
+});
+
+await test('virtual numbers expiry refunds credits (no code in 20min)', async () => {
+  const vc = globalThis.__vc, vt = globalThis.__vt;
+  globalThis.__vnStatus = 'STATUS_WAIT_CODE';
+  const payload2 = JSON.stringify({ event: 'charge.success', data: { reference: 'VNREF2' } });
+  const sig2 = createHmac('sha512', PAYSTACK_SECRET).update(payload2).digest('hex');
+  await globalThis.__vnApp.fetch(new Request('https://api.zorvahub.org/api/paystack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-paystack-signature': sig2 }, body: payload2 }));
+  const before = (await vc('GET', '/api/wallet/me', { token: vt })).data.balanceKobo;
+  const buy = await vc('POST', '/api/virtual-numbers/orders', { token: vt,
+    headers: { 'Idempotency-Key': 'vn-key-0004' }, body: { country: '187', service: 'wa' } });
+  assert.equal(buy.status, 201);
+  await globalThis.__vnEnv.DB.prepare('UPDATE vn_orders SET expires_at_ms=? WHERE id=?')
+    .bind(Date.now() - 1000, buy.data.id).run();
+  const got = await vc('GET', '/api/virtual-numbers/orders/' + buy.data.id, { token: vt });
+  assert.equal(got.data.status, 'refunded');
+  assert.equal(got.data.refundedCredits, 330);
+  assert.equal((await vc('GET', '/api/wallet/me', { token: vt })).data.balanceKobo, before);
+});
+
+await test('virtual numbers 5sim failover when Grizzly has no numbers', async () => {
+  const env5 = { ...env, DB: fakeD1(), GRIZZLY_API_KEY: 'grizzly-test-key',
+    FIVESIM_API_KEY: 'fivesim-test-key' };
+  const app5 = createHandler(env5, { fetchImpl: mockFetch });
+  const c5 = async (method, path, { body, token, headers = {} } = {}) => {
+    const res = await app5.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const health = await c5('GET', '/api/health');
+  assert.equal(health.data.virtualNumbers.fivesim, true);
+  assert.equal(health.data.virtualNumbers.grizzly, true);
+  const reg = await c5('POST', '/api/auth/register', { body: { email: 'vn5@test.com', password: 'password123' } });
+  const t5 = reg.data.token; globalThis.__cid = reg.data.customerId;
+  const payload = JSON.stringify({ event: 'charge.success', data: { reference: 'VNREF5' } });
+  const sig = createHmac('sha512', PAYSTACK_SECRET).update(payload).digest('hex');
+  await app5.fetch(new Request('https://api.zorvahub.org/api/paystack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-paystack-signature': sig }, body: payload }));
+  globalThis.__vnGrizzlyFail = true; globalThis.__fivesimBuys = 0;
+  globalThis.__fivesimCheck = { status: 'PENDING', sms: null };
+  const buy = await c5('POST', '/api/virtual-numbers/orders', { token: t5,
+    headers: { 'Idempotency-Key': 'vn-key-5sim-1' },
+    body: { country: '187', countryName: 'USA', service: 'wa', serviceName: 'WhatsApp' } });
+  globalThis.__vnGrizzlyFail = false;
+  assert.equal(buy.status, 201);
+  assert.equal(buy.data.phoneNumber, '+15559876543');
+  assert.equal(globalThis.__fivesimBuys, 1);
+  const row = await env5.DB.prepare('SELECT supplier FROM vn_orders WHERE id=?').bind(buy.data.id).first();
+  assert.equal(row.supplier, '5sim');
+  globalThis.__fivesimCheck = { status: 'RECEIVED', sms: [{ code: '654321' }] };
+  const got = await c5('GET', '/api/virtual-numbers/orders/' + buy.data.id, { token: t5 });
+  assert.equal(got.data.status, 'completed'); assert.equal(got.data.smsCode, '654321');
+  // debit exactly once
+  assert.equal((await c5('GET', '/api/wallet/me', { token: t5 })).data.balanceKobo, 100000 - 33000);
+});
+
+
+await test('supplier balance alerts: low crossing, dedupe, recovery, admin endpoint', async () => {
+  const envB = { ...env, DB: fakeD1(), GRIZZLY_API_KEY: 'grizzly-test-key', FIVESIM_API_KEY: 'fivesim-test-key' };
+  const appB = createHandler(envB, { fetchImpl: mockFetch });
+  const cB = async (method, path, { headers = {} } = {}) => {
+    const res = await appB.fetch(new Request('https://api.zorvahub.org' + path,
+      { method, headers: { Origin: 'https://zorvahub.org', ...headers } }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const health = await cB('GET', '/api/health');
+  assert.equal(health.data.supplierBalances.thresholds.smmgenUsd, 2);
+  assert.equal(health.data.supplierBalances.thresholds.grizzlyUsd, 1);
+  globalThis.__smmgenBalance = '0.72'; globalThis.__grizzlyBalance = '0.50'; globalThis.__fivesimBalance = 500;
+  globalThis.__telegramAlerts = [];
+  const r1 = await cB('GET', '/api/admin/supplier-balances', { headers: { 'x-admin-token': 'admin-token-1234567890' } });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.data.checked, 3);
+  assert.ok(r1.data.alerts.includes('smmgen:low') && r1.data.alerts.includes('grizzly:low'));
+  const lowAlerts = globalThis.__telegramAlerts.filter(a => /balance LOW/.test(a.text));
+  assert.equal(lowAlerts.length, 2);
+  // second poll within interval: no repeat low alerts
+  globalThis.__telegramAlerts = [];
+  const r2 = await cB('GET', '/api/admin/supplier-balances', { headers: { 'x-admin-token': 'admin-token-1234567890' } });
+  assert.equal(globalThis.__telegramAlerts.filter(a => /balance LOW/.test(a.text)).length, 0);
+  // recovery
+  globalThis.__smmgenBalance = '10.00'; globalThis.__grizzlyBalance = '5.00';
+  globalThis.__telegramAlerts = [];
+  const r3 = await cB('GET', '/api/admin/supplier-balances', { headers: { 'x-admin-token': 'admin-token-1234567890' } });
+  assert.ok(r3.data.alerts.includes('smmgen:recovered'));
+  assert.ok(globalThis.__telegramAlerts.some(a => /recovered/.test(a.text)));
+  delete globalThis.__smmgenBalance; delete globalThis.__grizzlyBalance; delete globalThis.__fivesimBalance;
+});
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

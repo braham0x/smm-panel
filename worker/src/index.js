@@ -1,0 +1,1952 @@
+// Zorva API — Cloudflare Worker (free tier) + D1.
+// Mirrors ~/workspace/smm-panel/backend (Node) routes, plus customer auth.
+// Secrets are Worker secrets / env only, never in code:
+//   SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, ADMIN_TOKEN,
+//   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GRIZZLY_API_KEY, FIVESIM_API_KEY
+// Plain vars: see wrangler.toml. Storage: D1 binding `DB`.
+
+const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const CHAINS = {
+  bep20: { key: 'bep20', label: 'BEP-20 (BSC)', type: 'evm',
+    contract: '0x55d398326f99059fF775485246999027B3197955', decimals: 18,
+    confirmations: 15, lookbackBlocks: 1200, chunkBlocks: 500,
+    rpcUrls: ['https://bsc-dataseed.binance.org', 'https://bsc-dataseed1.defibit.io', 'https://bsc-dataseed.ninicoin.io'] },
+  polygon: { key: 'polygon', label: 'Polygon', type: 'evm',
+    contract: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6,
+    confirmations: 64, lookbackBlocks: 3600, chunkBlocks: 500,
+    rpcUrls: ['https://polygon-rpc.com', 'https://polygon.drpc.org', 'https://1rpc.io/matic'] },
+  solana: { key: 'solana', label: 'Solana', type: 'solana',
+    contract: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', decimals: 6,
+    confirmations: 32, lookbackBlocks: 0, chunkBlocks: 0,
+    rpcUrls: ['https://api.mainnet-beta.solana.com', 'https://solana-rpc.publicnode.com'] },
+};
+const NETWORK_ALIASES = { bep20: 'bep20', bsc: 'bep20', bnb: 'bep20',
+  polygon: 'polygon', matic: 'polygon', pol: 'polygon',
+  solana: 'solana', sol: 'solana', spl: 'solana' };
+const CATEGORIES = {
+  deposit_not_reflecting: { label: 'Deposit not reflecting', priority: 'high' },
+  wrong_network: { label: 'Sent on wrong network', priority: 'high' },
+  fake_token: { label: 'Fake / wrong token', priority: 'high' },
+  order_drop_refill: { label: 'Order dropped / refill', priority: 'medium' },
+  order_status: { label: 'Order status / delivery', priority: 'medium' },
+  account: { label: 'Account / wallet', priority: 'medium' },
+  other: { label: 'Other', priority: 'low' },
+};
+const TICKET_STATUSES = ['open', 'answered', 'waiting_customer', 'resolved', 'closed'];
+const PBKDF2_ITERATIONS = 60000;
+const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
+
+function cfg(env) {
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && v !== '' && v != null ? n : d; };
+  const list = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const evm = env.ZORVA_USDT_BEP20_ADDRESS || '';
+  const addr = (v, type) => {
+    if (type === 'evm') return /^0x[0-9a-fA-F]{40}$/.test(v || '') ? v.toLowerCase() : '';
+    return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v || '') ? v : '';
+  };
+  const chains = {};
+  for (const [k, def] of Object.entries(CHAINS)) {
+    const raw = k === 'bep20' ? evm : k === 'polygon' ? (env.ZORVA_USDT_POLYGON_ADDRESS || evm) : env.ZORVA_USDT_SOLANA_ADDRESS;
+    const rpcEnv = list(env[`${k === 'bep20' ? 'BSC' : k.toUpperCase()}_RPC_URLS`]);
+    chains[k] = { ...def, address: addr(raw, def.type),
+      rpcUrls: rpcEnv.length ? rpcEnv : def.rpcUrls,
+      confirmations: num(env[k === 'bep20' ? 'CRYPTO_CONFIRMATIONS' : `CRYPTO_CONFIRMATIONS_${k.toUpperCase()}`], def.confirmations) };
+  }
+  return {
+    supplierApiUrl: env.SUPPLIER_API_URL || 'https://my.smmgen.com/api/v2',
+    supplierApiKey: String(env.SUPPLIER_API_KEY || '').trim(),
+    supplierFormat: (env.SUPPLIER_API_FORMAT || 'form').toLowerCase() === 'json' ? 'json' : 'form',
+    markup: num(env.MARKUP_MULTIPLIER, 2), usdNgnRate: num(env.USD_NGN_RATE, 1500),
+    priceRound: num(env.PRICE_ROUND_NGN, 10),
+    servicesTtlMs: num(env.SERVICES_CACHE_TTL_MS, 600000),
+    corsOrigins: list(env.CORS_ORIGIN || 'https://zorvahub.org,https://www.zorvahub.org'),
+    paystackSecret: String(env.PAYSTACK_SECRET_KEY || '').trim(),
+    paystackBase: (env.PAYSTACK_BASE_URL || 'https://api.paystack.co').replace(/\/+$/, ''),
+    paystackCallback: env.PAYSTACK_CALLBACK_URL || '',
+    paystackDvaBank: env.PAYSTACK_DVA_BANK || '',
+    minFund: num(env.MIN_FUND_NGN, 100), maxFund: num(env.MAX_FUND_NGN, 1000000),
+    adminToken: env.ADMIN_TOKEN || '',
+    googleClientId: String(env.GOOGLE_CLIENT_ID || '').trim(),
+    googleClientSecret: String(env.GOOGLE_CLIENT_SECRET || '').trim(),
+    googleRedirectUri: env.GOOGLE_REDIRECT_URI ||
+      'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/callback',
+    siteUrl: (env.SITE_URL || 'https://zorvahub.org').replace(/\/+$/, ''),
+    telegramToken: env.TELEGRAM_BOT_TOKEN || '', telegramChat: env.TELEGRAM_CHAT_ID || '',
+    grizzlyApiKey: String(env.GRIZZLY_API_KEY || '').trim(),
+    grizzlyBaseUrl: env.GRIZZLY_BASE_URL || 'https://api.grizzlysms.com/stubs/handler_api.php',
+    fivesimApiKey: String(env.FIVESIM_API_KEY || '').trim(),
+    fivesimBaseUrl: (env.FIVESIM_BASE_URL || 'https://5sim.net/v1').replace(/\/+$/, ''),
+    vnMarkup: num(env.VN_MARKUP_MULTIPLIER, 2.2), vnFloorCredits: num(env.VN_FLOOR_CREDITS, 100),
+    vnExpiryMin: num(env.VN_EXPIRY_MINUTES, 20),
+    balAlertSmmgen: num(env.BALANCE_ALERT_SMMGEN_USD, 2),
+    balAlertGrizzly: num(env.BALANCE_ALERT_GRIZZLY_USD, 1),
+    balAlertFivesim: num(env.BALANCE_ALERT_FIVESIM, 1),
+    balPollMin: num(env.BALANCE_POLL_MINUTES, 60),
+    invoiceExpiryMin: num(env.CRYPTO_INVOICE_EXPIRY_MINUTES, 30),
+    chains,
+  };
+}
+
+// ---------- small helpers ----------
+const err = (status, message) => Object.assign(new Error(message), { status });
+const bad = (m) => err(400, m);
+const nowIso = () => new Date().toISOString();
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const randHex = (n) => hex(crypto.getRandomValues(new Uint8Array(n)).buffer);
+async function sha256Hex(s) { return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))); }
+function timingSafeEqual(a, b) {
+  const x = new TextEncoder().encode(String(a || '')), y = new TextEncoder().encode(String(b || ''));
+  if (x.length !== y.length) return false;
+  let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
+  return d === 0;
+}
+const validEmail = (v) => typeof v === 'string' && v.trim().length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim());
+const normEmail = (v) => String(v).trim().toLowerCase();
+function validCustomerId(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(v.trim()) &&
+    !['__proto__', 'constructor', 'prototype'].includes(v.trim().toLowerCase());
+}
+
+async function pbkdf2(password, saltHex, iterations) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const salt = Uint8Array.from(saltHex.match(/../g).map((h) => parseInt(h, 16)));
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return hex(bits);
+}
+
+function makeCtx(env, deps = {}) {
+  const c = cfg(env);
+  // Workers' global fetch throws "Illegal invocation" when called as a
+  // method (ctx.fetchImpl(...)) — wrap it so `this` is never ctx.
+  const fetchImpl = deps.fetchImpl || ((...args) => fetch(...args));
+  const db = env.DB;
+  const notify = async (text) => {
+    if (!c.telegramToken || !c.telegramChat) return { sent: false };
+    try {
+      const r = await fetchImpl(`https://api.telegram.org/bot${c.telegramToken}/sendMessage`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: c.telegramChat, text: String(text).slice(0, 4000) }) });
+      return { sent: r.ok };
+    } catch { return { sent: false }; }
+  };
+  return { env, c, db, fetchImpl, notify, now: deps.now || (() => Date.now()) };
+}
+function needDb(ctx) { if (!ctx.db) throw err(503, 'Database not configured: bind D1 as DB.'); }
+
+// ---------- D1 wallet ledger (atomic via batch) ----------
+async function ensureWallet(ctx, customerId, email, userId) {
+  const t = nowIso();
+  await ctx.db.prepare(
+    `INSERT INTO wallets(customer_id,user_id,email,balance_kobo,created_at,updated_at)
+     VALUES(?,?,?,0,?,?) ON CONFLICT(customer_id) DO UPDATE SET
+       email=COALESCE(wallets.email, excluded.email),
+       user_id=COALESCE(wallets.user_id, excluded.user_id), updated_at=excluded.updated_at`)
+    .bind(customerId, userId || null, email || null, t, t).run();
+}
+async function getWalletRow(ctx, customerId) {
+  return ctx.db.prepare('SELECT * FROM wallets WHERE customer_id=?').bind(customerId).first();
+}
+async function resolveCustomer(ctx, { customerId, paystackCustomerCode, email, accountNumber }) {
+  if (customerId && await getWalletRow(ctx, customerId)) return customerId;
+  if (paystackCustomerCode) {
+    const w = await ctx.db.prepare('SELECT customer_id FROM wallets WHERE paystack_customer_code=?')
+      .bind(paystackCustomerCode).first();
+    if (w) return w.customer_id;
+  }
+  if (accountNumber) {
+    const rows = (await ctx.db.prepare(
+      'SELECT customer_id, virtual_account_json FROM wallets WHERE virtual_account_json IS NOT NULL').all()).results || [];
+    const w = rows.find((r) => { try { return JSON.parse(r.virtual_account_json).accountNumber === String(accountNumber); } catch { return false; } });
+    if (w) return w.customer_id;
+  }
+  if (email) {
+    const w = await ctx.db.prepare('SELECT customer_id FROM wallets WHERE lower(email)=?')
+      .bind(normEmail(email)).first();
+    if (w) return w.customer_id;
+  }
+  return customerId || null;
+}
+// Credit once per reference. Batch: balance update + ledger insert are one
+// D1 transaction; a duplicate reference fails the insert and rolls back.
+async function creditWallet(ctx, { customerId, email, paystackCustomerCode, accountNumber, amountKobo, reference, channel, event }) {
+  if (!reference) throw new Error('credit: reference required');
+  if (!Number.isInteger(amountKobo) || amountKobo <= 0) throw new Error('credit: bad amountKobo');
+  const dup = await ctx.db.prepare('SELECT customer_id FROM ledger WHERE reference=?').bind(reference).first();
+  if (dup) return { credited: false, duplicate: true, wallet: dup.customer_id ? await getWalletRow(ctx, dup.customer_id) : null };
+  const resolved = await resolveCustomer(ctx, { customerId, paystackCustomerCode, email, accountNumber });
+  if (!resolved) {
+    try {
+      await ctx.db.prepare('INSERT INTO unclaimed_credits(reference,amount_kobo,email,channel,event,created_at) VALUES(?,?,?,?,?,?)')
+        .bind(reference, amountKobo, email || null, channel || null, event || null, nowIso()).run();
+    } catch { return { credited: false, duplicate: true, wallet: null }; }
+    return { credited: false, duplicate: false, unclaimed: true, wallet: null };
+  }
+  await ensureWallet(ctx, resolved, email);
+  const t = nowIso();
+  try {
+    await ctx.db.batch([
+      ctx.db.prepare('UPDATE wallets SET balance_kobo=balance_kobo+?, updated_at=? WHERE customer_id=?')
+        .bind(amountKobo, t, resolved),
+      ctx.db.prepare(`INSERT INTO ledger(reference,customer_id,type,amount_kobo,balance_after_kobo,channel,event,created_at)
+        SELECT ?,?,'credit',?,balance_kobo,?,?,? FROM wallets WHERE customer_id=?`)
+        .bind(reference, resolved, amountKobo, channel || null, event || null, t, resolved),
+    ]);
+  } catch (e) {
+    if (/UNIQUE|constraint/i.test(e.message)) return { credited: false, duplicate: true, wallet: await getWalletRow(ctx, resolved) };
+    throw e;
+  }
+  if (paystackCustomerCode) {
+    await ctx.db.prepare('UPDATE wallets SET paystack_customer_code=COALESCE(paystack_customer_code,?) WHERE customer_id=?')
+      .bind(paystackCustomerCode, resolved).run();
+  }
+  return { credited: true, duplicate: false, wallet: await getWalletRow(ctx, resolved) };
+}
+// Debit once per reference, never overdraw. Ledger insert is conditional on
+// sufficient balance; the balance update only fires if that insert landed.
+async function debitWallet(ctx, { customerId, amountKobo, reference, channel, event }) {
+  if (!reference) throw new Error('debit: reference required');
+  if (!Number.isInteger(amountKobo) || amountKobo <= 0) throw new Error('debit: bad amountKobo');
+  const dup = await ctx.db.prepare('SELECT customer_id FROM ledger WHERE reference=?').bind(reference).first();
+  if (dup) return { debited: false, duplicate: true, wallet: await getWalletRow(ctx, customerId) };
+  const t = nowIso();
+  try {
+    await ctx.db.batch([
+      ctx.db.prepare(`INSERT INTO ledger(reference,customer_id,type,amount_kobo,balance_after_kobo,channel,event,created_at)
+        SELECT ?,?,'debit',?,balance_kobo-?,?,?,? FROM wallets
+        WHERE customer_id=? AND balance_kobo>=?`)
+        .bind(reference, customerId, amountKobo, amountKobo, channel || null, event || null, t, customerId, amountKobo),
+      ctx.db.prepare(`UPDATE wallets SET balance_kobo=balance_kobo-?, updated_at=?
+        WHERE customer_id=? AND EXISTS(SELECT 1 FROM ledger WHERE reference=?)`)
+        .bind(amountKobo, t, customerId, reference),
+    ]);
+  } catch (e) {
+    if (/UNIQUE|constraint/i.test(e.message)) return { debited: false, duplicate: true, wallet: await getWalletRow(ctx, customerId) };
+    throw e;
+  }
+  const landed = await ctx.db.prepare('SELECT reference FROM ledger WHERE reference=?').bind(reference).first();
+  const wallet = await getWalletRow(ctx, customerId);
+  if (!landed) return { debited: false, duplicate: false, insufficient: true, balanceKobo: wallet ? wallet.balance_kobo : 0, wallet };
+  return { debited: true, duplicate: false, wallet };
+}
+async function publicWallet(ctx, customerId) {
+  const w = await getWalletRow(ctx, customerId);
+  if (!w) return { customerId, exists: false, balanceKobo: 0, balanceNgn: 0, virtualAccount: null, transactions: [] };
+  const txs = (await ctx.db.prepare(
+    'SELECT reference,type,amount_kobo,channel,event,balance_after_kobo,created_at FROM ledger WHERE customer_id=? ORDER BY created_at DESC, rowid DESC LIMIT 50')
+    .bind(customerId).all()).results || [];
+  return { customerId: w.customer_id, exists: true, email: w.email,
+    balanceKobo: w.balance_kobo, balanceNgn: w.balance_kobo / 100,
+    virtualAccount: w.virtual_account_json ? JSON.parse(w.virtual_account_json) : null,
+    transactions: txs.reverse().map((x) => ({ reference: x.reference, type: x.type,
+      amountKobo: x.amount_kobo, channel: x.channel, event: x.event,
+      balanceAfterKobo: x.balance_after_kobo, at: x.created_at })) };
+}
+
+// ---------- supplier (Perfect Panel /api/v2) ----------
+async function supplierCall(ctx, action, params = {}) {
+  if (!ctx.c.supplierApiKey) throw err(503, 'Supplier not configured: set SUPPLIER_API_KEY secret.');
+  const body = { key: ctx.c.supplierApiKey, action, ...params };
+  // SMMGen reads the key from the query string; key-in-body = "Invalid API key".
+  const sep = ctx.c.supplierApiUrl.includes('?') ? '&' : '?';
+  const url = ctx.c.supplierApiUrl + sep + 'key=' + encodeURIComponent(ctx.c.supplierApiKey);
+  let res;
+  try {
+    res = await ctx.fetchImpl(url, { method: 'POST',
+      headers: { 'User-Agent': 'Zorva/1.0',
+        'Content-Type': ctx.c.supplierFormat === 'json' ? 'application/json' : 'application/x-www-form-urlencoded' },
+      body: ctx.c.supplierFormat === 'json' ? JSON.stringify(body)
+        : new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)])).toString() });
+  } catch (e) { throw err(502, `Could not reach supplier (${action}): ${e.message}`); }
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { throw err(502, `Supplier non-JSON (${action}, HTTP ${res.status})`); }
+  if (!res.ok) throw err(res.status === 401 ? 401 : 502, `Supplier rejected ${action}: ${data.error || res.status}`);
+  if (data && typeof data === 'object' && data.error) throw err(502, `Supplier error on ${action}: ${data.error}`);
+  return data;
+}
+function priceNgn(ctx, rateUsd) {
+  // Tiered markup (pricing audit 2026-12-24): flat x2 was far under market
+  // on cheap view services and needlessly high on expensive ones.
+  const cost = rateUsd * ctx.c.usdNgnRate;
+  const mult = cost < 50 ? 8 : cost <= 500 ? 2.2 : ctx.c.markup;
+  const floor = cost < 50 ? 50 : cost <= 500 ? 300 : ctx.c.priceRound;
+  const raw = Math.max(floor, cost * mult);
+  return Math.ceil(raw / ctx.c.priceRound) * ctx.c.priceRound;
+}
+function withMarkup(ctx, svc) {
+  const rateUsd = Number.parseFloat(svc.rate);
+  const flag = (v) => v === true || v === '1' || v === 1;
+  return { service: Number(svc.service), name: String(svc.name ?? ''), category: String(svc.category ?? ''),
+    type: String(svc.type ?? ''), rateUsd: Number.isFinite(rateUsd) ? rateUsd : 0,
+    rateNgn: Number.isFinite(rateUsd) ? priceNgn(ctx, rateUsd) : 0,
+    min: Number.parseInt(svc.min, 10) || 0, max: Number.parseInt(svc.max, 10) || 0,
+    refill: flag(svc.refill), cancel: flag(svc.cancel), dripfeed: flag(svc.dripfeed) };
+}
+async function getServices(ctx) {
+  const cached = await ctx.db.prepare('SELECT fetched_at, services_json FROM services_cache WHERE id=1').first();
+  if (cached && ctx.now() - cached.fetched_at < ctx.c.servicesTtlMs) return JSON.parse(cached.services_json);
+  const raw = await supplierCall(ctx, 'services');
+  if (!Array.isArray(raw)) throw err(502, 'Supplier returned unexpected services response');
+  const services = raw.map((s) => withMarkup(ctx, s));
+  await ctx.db.prepare(`INSERT INTO services_cache(id,fetched_at,services_json) VALUES(1,?,?)
+    ON CONFLICT(id) DO UPDATE SET fetched_at=excluded.fetched_at, services_json=excluded.services_json`)
+    .bind(ctx.now(), JSON.stringify(services)).run();
+  return services;
+}
+
+// ---------- Paystack ----------
+async function paystackCall(ctx, method, path, body) {
+  if (!ctx.c.paystackSecret) throw err(503, 'Paystack not configured: set PAYSTACK_SECRET_KEY secret.');
+  let res;
+  try {
+    res = await ctx.fetchImpl(ctx.c.paystackBase + path, { method,
+      headers: { Authorization: `Bearer ${ctx.c.paystackSecret}`,
+        'Content-Type': 'application/json', 'User-Agent': 'ZorvaBackend/1.0' },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) { throw err(502, `Could not reach Paystack (${method} ${path}): ${e.message}`); }
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { throw err(502, `Paystack non-JSON (${method} ${path}, HTTP ${res.status})`); }
+  if (!res.ok || data.status === false) {
+    throw err(res.status === 401 ? 502 : (res.status >= 400 && res.status < 500 ? 400 : 502),
+      `Paystack rejected ${method} ${path}: ${data.message || res.status}`);
+  }
+  return data.data;
+}
+async function verifyPaystackSignature(raw, signature, secret) {
+  if (!signature || !secret) return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw));
+  return timingSafeEqual(String(signature), hex(mac));
+}
+
+// ---------- crypto (ZPay USDT watcher) ----------
+const normalizeNetwork = (v) => v ? (NETWORK_ALIASES[String(v).trim().toLowerCase()] || null) : 'bep20';
+const formatUsdt = (milli) => `${Math.floor(milli / 1000)}.${String(milli % 1000).padStart(3, '0')}`;
+const milliToRaw = (milli, decimals) => (BigInt(milli) * (10n ** BigInt(decimals - 3))).toString();
+const padTopic = (a) => '0x' + '0'.repeat(24) + a.slice(2).toLowerCase();
+
+async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNgn, network }) {
+  const chainKey = normalizeNetwork(network);
+  if (!chainKey) throw bad(`Unknown network "${network}". Use bep20, polygon or solana.`);
+  const chain = ctx.c.chains[chainKey];
+  if (!chain.address) throw err(503, `Crypto payments on ${chain.label} not configured.`);
+  let baseUsd, creditKobo;
+  if (amountUsd !== undefined && amountUsd !== null && amountUsd !== '') {
+    baseUsd = Math.round(Number(amountUsd) * 100) / 100;
+    if (!Number.isFinite(baseUsd) || baseUsd <= 0) throw bad('amountUsd must be a positive number.');
+    creditKobo = Math.round(baseUsd * ctx.c.usdNgnRate * 100);
+  } else if (amountNgn !== undefined && amountNgn !== null && amountNgn !== '') {
+    const ngn = Number(amountNgn);
+    if (!Number.isFinite(ngn) || ngn <= 0) throw bad('amountNgn must be a positive number.');
+    baseUsd = Math.round((ngn / ctx.c.usdNgnRate) * 100) / 100;
+    creditKobo = Math.round(ngn * 100);
+  } else throw bad('amountUsd (or amountNgn) is required.');
+  if (baseUsd < 1 || baseUsd > 10000) throw bad('Crypto fund amount must be between $1 and $10,000.');
+  const t = ctx.now();
+  await ctx.db.prepare("UPDATE crypto_invoices SET status='expired' WHERE status='pending' AND expires_at_ms<?").bind(t).run();
+  const pending = await ctx.db.prepare(
+    "SELECT COUNT(*) AS n FROM crypto_invoices WHERE customer_id=? AND status='pending'").bind(customerId).first();
+  if (pending.n >= 10) throw err(429, 'Too many pending crypto invoices. Pay or let one expire first.');
+  const reservedRows = (await ctx.db.prepare(
+    "SELECT amount_milli_usd FROM crypto_invoices WHERE chain=? AND status!='paid' AND created_at_ms>?")
+    .bind(chainKey, t - 24 * 3600 * 1000).all()).results || [];
+  const reserved = new Set(reservedRows.map((r) => r.amount_milli_usd));
+  const baseMilli = Math.round(baseUsd * 1000);
+  let suffix = null;
+  for (let i = 0; i < 200 && suffix === null; i++) {
+    const s = 1 + (crypto.getRandomValues(new Uint16Array(1))[0] % 999);
+    if (!reserved.has(baseMilli + s)) suffix = s;
+  }
+  if (suffix === null) for (let s = 1; s <= 999; s++) if (!reserved.has(baseMilli + s)) { suffix = s; break; }
+  if (suffix === null) throw err(429, 'Too many pending invoices for this amount; try again shortly.');
+  const amountMilli = baseMilli + suffix;
+  const id = 'ZRV-CRYPTO-' + randHex(6).toUpperCase();
+  const expires = t + ctx.c.invoiceExpiryMin * 60000;
+  await ctx.db.prepare(`INSERT INTO crypto_invoices(id,customer_id,email,chain,base_usd,amount_milli_usd,
+    amount_raw,credit_kobo,status,created_at_ms,expires_at_ms) VALUES(?,?,?,?,?,?,?,?,'pending',?,?)`)
+    .bind(id, customerId, email || null, chainKey, baseUsd, amountMilli,
+      milliToRaw(amountMilli, chain.decimals), creditKobo, t, expires).run();
+  return publicInvoice(ctx, await getInvoiceRow(ctx, id));
+}
+const getInvoiceRow = (ctx, id) =>
+  ctx.db.prepare('SELECT * FROM crypto_invoices WHERE id=?').bind(id).first();
+function publicInvoice(ctx, inv) {
+  const chain = ctx.c.chains[inv.chain];
+  return { id: inv.id, status: inv.status, chain: inv.chain, network: chain.label,
+    token: 'USDT', contract: chain.contract, payToAddress: chain.address,
+    amountUsdt: formatUsdt(inv.amount_milli_usd), baseUsd: inv.base_usd,
+    creditKobo: inv.credit_kobo, creditNgn: inv.credit_kobo / 100,
+    confirmationsRequired: chain.confirmations, confirmationsSeen: inv.confirmations_seen || 0,
+    txHash: inv.tx_hash, paidLate: Boolean(inv.paid_late),
+    createdAt: new Date(inv.created_at_ms).toISOString(),
+    expiresAt: new Date(inv.expires_at_ms).toISOString(), paidAt: inv.paid_at,
+    instructions: `Send exactly ${formatUsdt(inv.amount_milli_usd)} USDT on ${chain.label} to ${chain.address} ` +
+      `within ${ctx.c.invoiceExpiryMin} minutes. Exact amount and network matter. ` +
+      `Wallet credits automatically after ${chain.confirmations} confirmations.` };
+}
+async function rpc(ctx, chain, method, params) {
+  let last;
+  for (const url of chain.rpcUrls) {
+    try {
+      const res = await ctx.fetchImpl(url, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.error) throw new Error(`RPC error: ${data.error.message || JSON.stringify(data.error)}`);
+      return data.result;
+    } catch (e) { last = e; }
+  }
+  throw last || new Error(`All ${chain.label} RPC endpoints failed`);
+}
+async function chainState(ctx, chainKey) {
+  await ctx.db.prepare('INSERT OR IGNORE INTO chain_state(chain) VALUES(?)').bind(chainKey).run();
+  return ctx.db.prepare('SELECT * FROM chain_state WHERE chain=?').bind(chainKey).first();
+}
+async function matchTransfer(ctx, chain, t) {
+  const used = await ctx.db.prepare('SELECT id FROM crypto_invoices WHERE tx_hash=? AND tx_log_index=?')
+    .bind(t.txHash, t.logIndex || 0).first();
+  if (used) return false;
+  const inv = await ctx.db.prepare(
+    `SELECT * FROM crypto_invoices WHERE chain=? AND status!='paid' AND tx_hash IS NULL
+     AND amount_raw=? AND created_at_ms>? ORDER BY created_at_ms LIMIT 1`)
+    .bind(chain.key, t.valueRaw, ctx.now() - 24 * 3600 * 1000).first();
+  if (!inv) return false;
+  const upd = await ctx.db.prepare(
+    `UPDATE crypto_invoices SET tx_hash=?, tx_log_index=?, tx_block=?, from_address=?,
+     paid_late=CASE WHEN status='expired' THEN 1 ELSE paid_late END, status='detected'
+     WHERE id=? AND tx_hash IS NULL`)
+    .bind(t.txHash, t.logIndex || 0, t.blockNumber, t.from || null, inv.id).run();
+  if (!upd.meta || upd.meta.changes === 0) return false;
+  await ctx.notify(`👀 Zorva crypto payment detected (${chain.label}): ${formatUsdt(inv.amount_milli_usd)} USDT ` +
+    `from ${inv.customer_id}, waiting ${chain.confirmations} confirmations. Tx ${t.txHash}`);
+  return true;
+}
+async function creditInvoice(ctx, chain, inv) {
+  const result = await creditWallet(ctx, { customerId: inv.customer_id, email: inv.email,
+    amountKobo: inv.credit_kobo,
+    reference: `crypto:${chain.key}:${inv.tx_hash}:${inv.tx_log_index || 0}`,
+    channel: `crypto_usdt_${chain.key}`, event: 'crypto.invoice.paid' });
+  await ctx.db.prepare("UPDATE crypto_invoices SET status='paid', paid_at=? WHERE id=?")
+    .bind(nowIso(), inv.id).run();
+  if (result.credited) {
+    await ctx.notify(`💰 Zorva wallet funded by crypto (${chain.label}): ${formatUsdt(inv.amount_milli_usd)} USDT ` +
+      `(₦${(inv.credit_kobo / 100).toLocaleString('en-NG')}) by ${inv.customer_id}. ` +
+      `New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Tx ${inv.tx_hash}`);
+  }
+  return true;
+}
+async function pollEvm(ctx, chain) {
+  const cs = await chainState(ctx, chain.key);
+  const latest = Number(BigInt(await rpc(ctx, chain, 'eth_blockNumber', [])));
+  let last = cs.last_scanned_block;
+  if (last === null || last === undefined || last > latest) last = Math.max(0, latest - chain.lookbackBlocks);
+  let detected = 0, chunks = 0;
+  // Bound subrequests per cron run (free tier); progress persists in D1.
+  while (last < latest && chunks < 6) {
+    const from = last + 1, to = Math.min(latest, from + chain.chunkBlocks - 1);
+    const logs = await rpc(ctx, chain, 'eth_getLogs', [{ address: chain.contract,
+      fromBlock: '0x' + from.toString(16), toBlock: '0x' + to.toString(16),
+      topics: [TRANSFER_TOPIC, null, padTopic(chain.address)] }]);
+    for (const log of logs || []) {
+      const t = { txHash: log.transactionHash,
+        logIndex: Number(BigInt(log.logIndex || '0x0')),
+        blockNumber: Number(BigInt(log.blockNumber)),
+        from: log.topics && log.topics[1] ? '0x' + log.topics[1].slice(-40).toLowerCase() : null,
+        valueRaw: BigInt(log.data || '0x0').toString() };
+      if (await matchTransfer(ctx, chain, t)) detected++;
+    }
+    last = to; chunks++;
+    await ctx.db.prepare('UPDATE chain_state SET last_scanned_block=? WHERE chain=?').bind(last, chain.key).run();
+  }
+  let credited = 0;
+  const detectedRows = (await ctx.db.prepare(
+    "SELECT * FROM crypto_invoices WHERE chain=? AND status='detected' AND tx_hash IS NOT NULL")
+    .bind(chain.key).all()).results || [];
+  for (const inv of detectedRows) {
+    const confs = Math.max(0, latest - inv.tx_block + 1);
+    await ctx.db.prepare('UPDATE crypto_invoices SET confirmations_seen=? WHERE id=?').bind(confs, inv.id).run();
+    if (confs >= chain.confirmations && await creditInvoice(ctx, chain, inv)) credited++;
+  }
+  return { latest, lastScannedBlock: last, detected, credited };
+}
+async function pollSolana(ctx, chain) {
+  const cs = await chainState(ctx, chain.key);
+  let tokenAccount = cs.token_account;
+  if (!tokenAccount) {
+    const res = await rpc(ctx, chain, 'getTokenAccountsByOwner',
+      [chain.address, { mint: chain.contract }, { encoding: 'jsonParsed' }]);
+    tokenAccount = res && res.value && res.value[0] && res.value[0].pubkey;
+    if (tokenAccount) {
+      await ctx.db.prepare('UPDATE chain_state SET token_account=? WHERE chain=?').bind(tokenAccount, chain.key).run();
+    } else return { latest: null, detected: 0, credited: 0, note: 'no token account' };
+  }
+  const latestSlot = await rpc(ctx, chain, 'getSlot', [{ commitment: 'finalized' }]);
+  const sigs = await rpc(ctx, chain, 'getSignaturesForAddress',
+    [tokenAccount, { limit: 20, commitment: 'finalized',
+      ...(cs.last_signature ? { until: cs.last_signature } : {}) }]) || [];
+  let detected = 0;
+  for (const sigInfo of [...sigs].reverse()) {
+    if (sigInfo.err) continue;
+    const tx = await rpc(ctx, chain, 'getTransaction',
+      [sigInfo.signature, { encoding: 'jsonParsed', commitment: 'finalized', maxSupportedTransactionVersion: 0 }]);
+    if (!tx || !tx.meta) continue;
+    const keys = (tx.transaction.message.accountKeys || []).map((k) => typeof k === 'string' ? k : k.pubkey);
+    const idx = keys.indexOf(tokenAccount);
+    const bal = (list) => {
+      const b = (list || []).find((x) => x.accountIndex === idx && x.mint === chain.contract);
+      return b ? BigInt(b.uiTokenAmount.amount) : 0n;
+    };
+    const delta = bal(tx.meta.postTokenBalances) - bal(tx.meta.preTokenBalances);
+    if (delta <= 0n) continue;
+    if (await matchTransfer(ctx, chain, { txHash: sigInfo.signature, logIndex: 0,
+      blockNumber: sigInfo.slot, from: null, valueRaw: delta.toString() })) detected++;
+  }
+  if (sigs.length) {
+    await ctx.db.prepare('UPDATE chain_state SET last_signature=? WHERE chain=?').bind(sigs[0].signature, chain.key).run();
+  }
+  let credited = 0;
+  const rows = (await ctx.db.prepare(
+    "SELECT * FROM crypto_invoices WHERE chain='solana' AND status='detected' AND tx_hash IS NOT NULL").all()).results || [];
+  for (const inv of rows) {
+    const confs = Math.max(chain.confirmations, latestSlot - inv.tx_block + 1);
+    await ctx.db.prepare('UPDATE crypto_invoices SET confirmations_seen=? WHERE id=?').bind(confs, inv.id).run();
+    if (await creditInvoice(ctx, chain, inv)) credited++;
+  }
+  return { latest: latestSlot, detected, credited };
+}
+async function pollCrypto(ctx) {
+  needDb(ctx);
+  await ctx.db.prepare("UPDATE crypto_invoices SET status='expired' WHERE status='pending' AND expires_at_ms<?")
+    .bind(ctx.now()).run();
+  const perChain = {}; let detected = 0, credited = 0;
+  for (const chain of Object.values(ctx.c.chains)) {
+    if (!chain.address) { perChain[chain.key] = { skipped: 'not configured' }; continue; }
+    try {
+      perChain[chain.key] = chain.type === 'solana' ? await pollSolana(ctx, chain) : await pollEvm(ctx, chain);
+    } catch (e) { perChain[chain.key] = { error: e.message }; }
+    detected += perChain[chain.key].detected || 0;
+    credited += perChain[chain.key].credited || 0;
+  }
+  return { detected, credited, perChain };
+}
+
+// ---------- support ----------
+function faqAnswer(category) {
+  const contracts = Object.values(CHAINS).map((c) => `• ${c.label}: ${c.contract}`).join('\n');
+  const FAQ = {
+    deposit_not_reflecting: 'Most deposits credit automatically. Crypto: after confirmations ' +
+      '(BEP-20 ~45s, Polygon ~2-3 min, Solana ~1 min finalised), exact unique amount + selected network required. ' +
+      'Card/transfer: when Paystack confirms, usually minutes. Do NOT pay again. After 30 minutes reply with ' +
+      'method, amount, network and tx hash / Paystack reference. Never send seed phrase, password or OTP.',
+    order_drop_refill: 'Drops happen when platforms remove low-quality accounts/views. If your service included ' +
+      'refill, reply with order id, link, start count and current count. Do not reorder the same link during refill.',
+    wrong_network: 'USDT sent on a different network than your invoice is NOT credited automatically and may be ' +
+      'unrecoverable. Do not pay again yet; reply with network used, amount, tx hash and address sent to. ' +
+      'Never pay anyone promising to reverse a blockchain transaction, never share your seed phrase.',
+    fake_token: `Anyone can create a token named "USDT". Zorva only credits the OFFICIAL USDT contract:\n${contracts}\n` +
+      'Other tokens are worthless, not credited, cannot be converted/refunded. Do not interact with suspicious ' +
+      'tokens or enter your seed phrase on sites they link to.',
+    order_status: 'Most orders start within minutes; completion depends on quantity/service. Check order status ' +
+      'with your order id. Stuck 24h+ with no movement: reply with order id + link for chase or wallet refund.',
+    account: 'Tell us the account email and expected vs seen (balance, order id, error). Never share password, ' +
+      'OTP or seed phrase — support never asks.',
+    other: 'Ticket received; a human will reply, deposit problems first. Add order id or payment reference if you ' +
+      'have one. Never share passwords, OTPs or seed phrases.',
+  };
+  return FAQ[category] || FAQ.other;
+}
+function normalizeCategory(v) {
+  if (!v) return 'other';
+  const key = String(v).trim().toLowerCase().replace(/\s+/g, '_');
+  if (CATEGORIES[key]) return key;
+  const aliases = { deposit: 'deposit_not_reflecting', payment: 'deposit_not_reflecting',
+    refill: 'order_drop_refill', drop: 'order_drop_refill', fake: 'fake_token', scam: 'fake_token',
+    order: 'order_status', delivery: 'order_status', wallet: 'account' };
+  return aliases[key] || null;
+}
+function detectCategory(message) {
+  const m = String(message || '').toLowerCase();
+  if (/\b(fake|scam|wrong token|not real usdt|impersonat)/.test(m)) return 'fake_token';
+  if (/wrong (network|chain)/.test(m)) return 'wrong_network';
+  if (/not reflecting|deposit.*(not|never).*(reflect|credit|show)|balance.*(not|still)/.test(m)) return 'deposit_not_reflecting';
+  if (/\b(drop|dropped|refill|lost followers|lost views)/.test(m)) return 'order_drop_refill';
+  if (/\b(order|delivery|stuck|pending|how long)/.test(m)) return 'order_status';
+  return null;
+}
+const ticketOut = (r) => ({ id: r.id, name: r.name, email: r.email, orderId: r.order_id,
+  category: r.category, categoryLabel: CATEGORIES[r.category].label, priority: r.priority,
+  status: r.status, messages: JSON.parse(r.messages_json),
+  firstResponseAt: r.first_response_at, resolvedAt: r.resolved_at,
+  createdAt: r.created_at, updatedAt: r.updated_at });
+
+// ---------- auth ----------
+async function issueSession(ctx, userId) {
+  const token = randHex(32);
+  await ctx.db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)')
+    .bind(await sha256Hex(token), userId, ctx.now() + SESSION_TTL_MS, nowIso()).run();
+  return token;
+}
+async function sessionUser(ctx, req) {
+  const auth = req.headers.get('authorization') || '';
+  if (!auth.startsWith('Bearer ')) return null;
+  const hash = await sha256Hex(auth.slice(7).trim());
+  const row = await ctx.db.prepare(
+    `SELECT u.id, u.email FROM sessions s JOIN users u ON u.id=s.user_id
+     WHERE s.token_hash=? AND s.expires_at>?`).bind(hash, ctx.now()).first();
+  return row ? { id: row.id, email: row.email, customerId: row.id } : null;
+}
+async function requireUser(ctx, req) {
+  const user = await sessionUser(ctx, req);
+  if (!user) throw err(401, 'Login required.');
+  return user;
+}
+function isAdmin(ctx, req) {
+  if (!ctx.c.adminToken || ctx.c.adminToken.length < 16) return false;
+  const auth = req.headers.get('authorization') || '';
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7) : req.headers.get('x-admin-token');
+  return Boolean(provided) && timingSafeEqual(provided, ctx.c.adminToken);
+}
+async function requireAdmin(ctx, req) {
+  if (!ctx.c.adminToken || ctx.c.adminToken.length < 16) {
+    throw err(503, 'Admin endpoints disabled: set ADMIN_TOKEN secret (min 16 chars).');
+  }
+  if (!isAdmin(ctx, req)) { await rateLimit(ctx, req, 'admin-auth-fail', 20); throw err(401, 'Invalid admin token.'); }
+}
+// Customer identity comes from the session; a body customerId that disagrees
+// is rejected (no spending someone else's wallet by guessing their id).
+function assertCustomerMatches(user, body) {
+  if (body && body.customerId !== undefined && body.customerId !== null && body.customerId !== '' &&
+      String(body.customerId) !== user.customerId) {
+    throw err(403, 'customerId does not match your account.');
+  }
+}
+
+// ---------- rate limit (D1 fixed window, per IP+bucket) ----------
+async function rateLimit(ctx, req, bucket, limit, windowMs = 3600000) {
+  const ip = req.headers.get('cf-connecting-ip') || req.headers.get('x-forwarded-for') || 'unknown';
+  const key = `${bucket}:${ip}`;
+  const windowStart = Math.floor(ctx.now() / windowMs) * windowMs;
+  const row = await ctx.db.prepare(
+    `INSERT INTO rate_limits(key,window_start,count) VALUES(?,?,1)
+     ON CONFLICT(key) DO UPDATE SET
+       count=CASE WHEN rate_limits.window_start=? THEN rate_limits.count+1 ELSE 1 END,
+       window_start=excluded.window_start
+     RETURNING count`)
+    .bind(key, windowStart, windowStart).first();
+  if (row && row.count > limit) {
+    throw Object.assign(err(429, 'Too many requests. Try again later.'),
+      { retryAfter: Math.ceil((windowStart + windowMs - ctx.now()) / 1000) });
+  }
+}
+
+// ---------- HTTP plumbing ----------
+function corsHeaders(ctx, req) {
+  const origin = req.headers.get('origin');
+  const h = { 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, Idempotency-Key',
+    'Vary': 'Origin', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Cache-Control': 'no-store' };
+  if (origin && ctx.c.corsOrigins.includes(origin)) h['Access-Control-Allow-Origin'] = origin;
+  return h;
+}
+const json = (ctx, req, status, obj, extra = {}) => new Response(JSON.stringify(obj),
+  { status, headers: { ...corsHeaders(ctx, req), 'Content-Type': 'application/json', ...extra } });
+async function readJson(req) {
+  const raw = await req.text();
+  if (raw.length > 65536) throw err(413, 'Request body too large.');
+  if (!raw.trim()) return {};
+  try { return JSON.parse(raw); } catch { throw bad('Request body must be valid JSON.'); }
+}
+function orderOut(r) {
+  return { id: r.id, customerId: r.customer_id, idempotencyKey: r.idempotency_key,
+    supplierOrderId: r.supplier_order_id, service: r.service, serviceName: r.service_name,
+    link: r.link, quantity: r.quantity, chargeUsd: r.charge_usd, chargeNgn: r.charge_ngn,
+    priceKobo: r.price_kobo, refundedKobo: r.refunded_kobo, status: r.status,
+    remains: r.remains, startCount: r.start_count, refillOrderId: r.refill_order_id,
+    contact: r.contact, createdAt: r.created_at, updatedAt: r.updated_at };
+}
+function validateOrderInput(body, services) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Request body must be a JSON object.');
+  const serviceId = typeof body.service === 'number' ? body.service
+    : (/^\d+$/.test(String(body.service || '').trim()) ? Number(body.service) : NaN);
+  if (!Number.isInteger(serviceId) || serviceId <= 0) throw bad('service must be a service id number.');
+  const svc = services.find((s) => s.service === serviceId);
+  if (!svc) throw bad(`Unknown service id ${serviceId}.`);
+  const link = typeof body.link === 'string' ? body.link.trim() : '';
+  if (!link) throw bad('link is required.');
+  if (link.length > 2048) throw bad('link is too long.');
+  if (!/^@[A-Za-z0-9._-]+$/.test(link)) {
+    let u; try { u = new URL(link); } catch { throw bad('link must be a full URL (https://...) or an @username.'); }
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password ||
+        /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1)/i.test(u.hostname)) {
+      throw bad('link must be a public http(s) URL or an @username.');
+    }
+  }
+  const quantity = typeof body.quantity === 'number' ? body.quantity
+    : (/^\d+$/.test(String(body.quantity || '').trim()) ? Number(body.quantity) : NaN);
+  if (!Number.isInteger(quantity)) throw bad('quantity must be a whole number.');
+  if (quantity < svc.min || quantity > svc.max) throw bad(`quantity must be between ${svc.min} and ${svc.max} for this service.`);
+  return { svc, link, quantity };
+}
+
+// ---------- route handlers ----------
+async function handleRegister(ctx, req) {
+  await rateLimit(ctx, req, 'auth', 20);
+  const body = await readJson(req);
+  if (!validEmail(body.email)) throw bad('A valid email is required.');
+  const email = normEmail(body.email);
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (password.length < 8 || password.length > 200) throw bad('Password must be 8-200 chars.');
+  const existing = await ctx.db.prepare('SELECT id FROM users WHERE email=?').bind(email).first();
+  if (existing) throw err(409, 'Account already exists. Login instead.');
+  const id = 'cus_' + randHex(8);
+  const salt = randHex(16);
+  const hash = await pbkdf2(password, salt, PBKDF2_ITERATIONS);
+  await ctx.db.prepare('INSERT INTO users(id,email,password_hash,salt,iterations,created_at) VALUES(?,?,?,?,?,?)')
+    .bind(id, email, hash, salt, PBKDF2_ITERATIONS, nowIso()).run();
+  await ensureWallet(ctx, id, email, id);
+  const token = await issueSession(ctx, id);
+  return json(ctx, req, 201, { token, customerId: id, email });
+}
+async function handleLogin(ctx, req) {
+  await rateLimit(ctx, req, 'auth', 20);
+  const body = await readJson(req);
+  if (!validEmail(body.email)) throw bad('A valid email is required.');
+  const user = await ctx.db.prepare('SELECT * FROM users WHERE email=?').bind(normEmail(body.email)).first();
+  // Same work + same error whether the account exists or not.
+  const salt = user ? user.salt : '00'.repeat(16);
+  const hash = await pbkdf2(String(body.password || ''), salt, user ? user.iterations : PBKDF2_ITERATIONS);
+  if (!user || !timingSafeEqual(hash, user.password_hash)) throw err(401, 'Invalid email or password.');
+  const token = await issueSession(ctx, user.id);
+  return json(ctx, req, 200, { token, customerId: user.id, email: user.email });
+}
+// ---------- Google sign-in (OAuth 2.0 authorization code + PKCE) ----------
+// GET /api/auth/google/start -> Google consent -> GET .../callback ->
+// session issued -> 302 zorvahub.org/#login?token=<session> (fragment, so
+// the token never reaches a server log). Frontend stores the token, then
+// calls GET /api/auth/me. Requires GOOGLE_CLIENT_ID/SECRET Worker secrets;
+// until they are set, start redirects back with ?error=google_unavailable.
+const GOOGLE_STATE_COOKIE = 'zorva_oauth_state';
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function b64urlDecode(s) {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4);
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+function siteRedirect(ctx, req, fragment, extraHeaders = {}) {
+  return new Response(null, { status: 302, headers: {
+    ...corsHeaders(ctx, req), Location: `${ctx.c.siteUrl}/#${fragment}`, ...extraHeaders } });
+}
+const googleFail = (ctx, req, code) => siteRedirect(ctx, req, `login?error=${code}`,
+  { 'Set-Cookie': `${GOOGLE_STATE_COOKIE}=; HttpOnly; Secure; SameSite=Lax; ` +
+    'Path=/api/auth/google; Max-Age=0' });
+
+async function handleGoogleStart(ctx, req) {
+  await rateLimit(ctx, req, 'auth', 20);
+  if (!ctx.c.googleClientId || !ctx.c.googleClientSecret) {
+    return googleFail(ctx, req, 'google_unavailable');
+  }
+  const state = randHex(32), nonce = randHex(16), verifier = randHex(32);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(verifier)));
+  await ctx.db.prepare('DELETE FROM oauth_states WHERE expires_at<?').bind(ctx.now()).run();
+  await ctx.db.prepare(
+    'INSERT INTO oauth_states(state_hash,nonce,code_verifier,expires_at,created_at) VALUES(?,?,?,?,?)')
+    .bind(await sha256Hex(state), nonce, verifier, ctx.now() + 600000, nowIso()).run();
+  const auth = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  auth.search = new URLSearchParams({
+    client_id: ctx.c.googleClientId, redirect_uri: ctx.c.googleRedirectUri,
+    response_type: 'code', scope: 'openid email profile', state, nonce,
+    code_challenge: challenge, code_challenge_method: 'S256',
+    prompt: 'select_account' }).toString();
+  return new Response(null, { status: 302, headers: { ...corsHeaders(ctx, req),
+    Location: auth.toString(),
+    'Set-Cookie': `${GOOGLE_STATE_COOKIE}=${state}; HttpOnly; Secure; SameSite=Lax; ` +
+      'Path=/api/auth/google; Max-Age=600' } });
+}
+
+// Verify a Google id_token properly: RS256 signature against Google's JWKS
+// (cached in-isolate, refetched once on unknown kid), then aud/iss/exp/nonce.
+let googleJwksCache = { keys: null, fetchedAt: 0 };
+async function googleJwks(ctx, force) {
+  if (!force && googleJwksCache.keys && ctx.now() - googleJwksCache.fetchedAt < 3600000) {
+    return googleJwksCache.keys;
+  }
+  const r = await ctx.fetchImpl('https://www.googleapis.com/oauth2/v3/certs');
+  if (!r.ok) throw err(502, 'Could not fetch Google signing keys.');
+  const keys = (await r.json()).keys || [];
+  googleJwksCache = { keys, fetchedAt: ctx.now() };
+  return keys;
+}
+async function verifyGoogleIdToken(ctx, idToken, expectedNonce) {
+  const parts = String(idToken || '').split('.');
+  if (parts.length !== 3) throw err(401, 'Invalid Google id_token.');
+  let header, claims;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[0])));
+    claims = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+  } catch { throw err(401, 'Invalid Google id_token.'); }
+  if (header.alg !== 'RS256' || !header.kid) throw err(401, 'Invalid Google id_token.');
+  let jwk = (await googleJwks(ctx, false)).find((k) => k.kid === header.kid);
+  if (!jwk) jwk = (await googleJwks(ctx, true)).find((k) => k.kid === header.kid);
+  if (!jwk) throw err(401, 'Unknown Google signing key.');
+  const key = await crypto.subtle.importKey('jwk',
+    { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key,
+    b64urlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  if (!ok) throw err(401, 'Google id_token signature check failed.');
+  const nowSec = Math.floor(ctx.now() / 1000);
+  if (claims.aud !== ctx.c.googleClientId) throw err(401, 'Google id_token audience mismatch.');
+  if (!['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss)) {
+    throw err(401, 'Google id_token issuer mismatch.');
+  }
+  if (!claims.exp || claims.exp <= nowSec) throw err(401, 'Google id_token expired.');
+  if (claims.nonce !== expectedNonce) throw err(401, 'Google id_token nonce mismatch.');
+  if (claims.email_verified !== true && claims.email_verified !== 'true') {
+    throw err(401, 'Google email is not verified.');
+  }
+  if (!claims.sub || !validEmail(claims.email)) throw err(401, 'Google account has no usable email.');
+  return { sub: String(claims.sub), email: normEmail(claims.email) };
+}
+
+async function handleGoogleCallback(ctx, req, url) {
+  await rateLimit(ctx, req, 'auth', 20);
+  if (!ctx.c.googleClientId || !ctx.c.googleClientSecret) {
+    return googleFail(ctx, req, 'google_unavailable');
+  }
+  const code = url.searchParams.get('code') || '';
+  const state = url.searchParams.get('state') || '';
+  if (url.searchParams.get('error') || !code || !state) {
+    return googleFail(ctx, req, 'google_cancelled');
+  }
+  // State must match the cookie set at /start (binds flow to this browser)
+  // and a live single-use server row.
+  const cookie = (req.headers.get('cookie') || '').split(';')
+    .map((s) => s.trim()).find((s) => s.startsWith(GOOGLE_STATE_COOKIE + '='));
+  if (!cookie || !timingSafeEqual(cookie.slice(GOOGLE_STATE_COOKIE.length + 1), state)) {
+    return googleFail(ctx, req, 'google_failed');
+  }
+  const row = await ctx.db.prepare('SELECT * FROM oauth_states WHERE state_hash=?')
+    .bind(await sha256Hex(state)).first();
+  if (row) {
+    await ctx.db.prepare('DELETE FROM oauth_states WHERE state_hash=?')
+      .bind(row.state_hash).run();
+  }
+  if (!row || row.expires_at < ctx.now()) return googleFail(ctx, req, 'google_failed');
+
+  let identity;
+  try {
+    const tokenRes = await ctx.fetchImpl('https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ code, client_id: ctx.c.googleClientId,
+        client_secret: ctx.c.googleClientSecret, redirect_uri: ctx.c.googleRedirectUri,
+        grant_type: 'authorization_code', code_verifier: row.code_verifier }).toString() });
+    const tokens = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokens.id_token) throw err(401, 'Google code exchange failed.');
+    identity = await verifyGoogleIdToken(ctx, tokens.id_token, row.nonce);
+  } catch (e) {
+    console.error('[zorva-worker] google callback failed:', e.message);
+    return googleFail(ctx, req, 'google_failed');
+  }
+
+  // Upsert: known Google sub first, else link to the password account with
+  // the same (Google-verified) email, else create a Google-only account.
+  let user = await ctx.db.prepare('SELECT * FROM users WHERE google_sub=?')
+    .bind(identity.sub).first();
+  if (!user) {
+    const byEmail = await ctx.db.prepare('SELECT * FROM users WHERE email=?')
+      .bind(identity.email).first();
+    if (byEmail && byEmail.google_sub && byEmail.google_sub !== identity.sub) {
+      return googleFail(ctx, req, 'google_failed'); // email tied to another Google acct
+    }
+    if (byEmail) {
+      await ctx.db.prepare('UPDATE users SET google_sub=? WHERE id=?')
+        .bind(identity.sub, byEmail.id).run();
+      user = byEmail;
+    } else {
+      const id = 'cus_' + randHex(8);
+      try {
+        await ctx.db.prepare(
+          `INSERT INTO users(id,email,password_hash,salt,iterations,created_at,google_sub)
+           VALUES(?,?,?,?,?,?,?)`)
+          .bind(id, identity.email, randHex(32), randHex(16), PBKDF2_ITERATIONS,
+            nowIso(), identity.sub).run();
+        user = { id, email: identity.email };
+      } catch { // lost a race: re-read by sub/email
+        user = await ctx.db.prepare('SELECT * FROM users WHERE google_sub=? OR email=?')
+          .bind(identity.sub, identity.email).first();
+        if (!user) return googleFail(ctx, req, 'google_failed');
+      }
+    }
+  }
+  await ensureWallet(ctx, user.id, user.email, user.id);
+  const token = await issueSession(ctx, user.id);
+  return siteRedirect(ctx, req, `login?token=${token}`,
+    { 'Set-Cookie': `${GOOGLE_STATE_COOKIE}=; HttpOnly; Secure; SameSite=Lax; ` +
+      'Path=/api/auth/google; Max-Age=0' });
+}
+async function handleCreateOrder(ctx, req) {
+  await rateLimit(ctx, req, 'orders', 20);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  const services = await getServices(ctx);
+  const { svc, link, quantity } = validateOrderInput(body, services);
+  const priceKobo = Math.ceil((svc.rateNgn * quantity) / 1000) * 100;
+  if (!Number.isInteger(priceKobo) || priceKobo <= 0) throw bad('Service has no valid price.');
+  const idem = String(req.headers.get('idempotency-key') || body.idempotencyKey || '').trim();
+  if (idem && !/^[A-Za-z0-9._-]{8,80}$/.test(idem)) throw bad('Idempotency-Key format is invalid.');
+  if (idem) {
+    const prev = await ctx.db.prepare('SELECT * FROM orders WHERE customer_id=? AND idempotency_key=?')
+      .bind(user.customerId, idem).first();
+    if (prev) return json(ctx, req, 200, orderOut(prev));
+  }
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const orderId = 'ZRV-' + randHex(6).toUpperCase();
+  const debit = await debitWallet(ctx, { customerId: user.customerId, amountKobo: priceKobo,
+    reference: 'order:' + orderId, channel: 'wallet', event: 'order.debit' });
+  if (!debit.debited) {
+    throw err(402, `Insufficient wallet balance: need ₦${(priceKobo / 100).toLocaleString('en-NG')}, ` +
+      `have ₦${((debit.balanceKobo || 0) / 100).toLocaleString('en-NG')}. Fund your wallet first.`);
+  }
+  let placed;
+  try {
+    placed = await supplierCall(ctx, 'add', { service: svc.service, link, quantity });
+    if (!placed || placed.order === undefined) throw err(502, 'Supplier did not return an order id');
+  } catch (e) {
+    await creditWallet(ctx, { customerId: user.customerId, amountKobo: priceKobo,
+      reference: 'order-refund:' + orderId, channel: 'wallet', event: 'order.refund_supplier_failed' });
+    if (isBalanceError(e)) await alertBalanceFailure(ctx, 'smmgen', 'SMMGen', `Boost order ${orderId}: ${e.message}`);
+    throw e;
+  }
+  const chargeUsd = placed.charge !== undefined ? Number.parseFloat(placed.charge) : (svc.rateUsd * quantity) / 1000;
+  const t = nowIso();
+  await ctx.db.prepare(`INSERT INTO orders(id,customer_id,idempotency_key,supplier_order_id,service,service_name,
+    link,quantity,charge_usd,charge_ngn,price_kobo,status,remains,contact,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,'Pending',?,?,?,?)`)
+    .bind(orderId, user.customerId, idem || null, Number(placed.order), svc.service, svc.name,
+      link, quantity, Number.isFinite(chargeUsd) ? chargeUsd : null, priceKobo / 100,
+      priceKobo, quantity,
+      typeof body.contact === 'string' ? body.contact.slice(0, 200) : null, t, t).run();
+  const rec = await ctx.db.prepare('SELECT * FROM orders WHERE id=?').bind(orderId).first();
+  return json(ctx, req, 201, orderOut(rec));
+}
+async function handleListOrders(ctx, req, url) {
+  const user = await requireUser(ctx, req);
+  const lim = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+  const off = Math.max(0, Number.parseInt(url.searchParams.get('offset'), 10) || 0);
+  const status = url.searchParams.get('status');
+  const where = ['customer_id=?'], binds = [user.customerId];
+  if (status) { where.push('status=?'); binds.push(status.slice(0, 40)); }
+  const clause = 'WHERE ' + where.join(' AND ');
+  const total = (await ctx.db.prepare(`SELECT COUNT(*) AS n FROM orders ${clause}`)
+    .bind(...binds).first()).n;
+  const rows = (await ctx.db.prepare(
+    `SELECT * FROM orders ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`)
+    .bind(...binds, lim, off).all()).results || [];
+  return json(ctx, req, 200, { total, limit: lim, offset: off, orders: rows.map(orderOut) });
+}
+async function ownOrder(ctx, req, id) {
+  const rec = await ctx.db.prepare('SELECT * FROM orders WHERE id=?').bind(id).first();
+  if (!rec) throw err(404, `Order ${id} not found.`);
+  if (isAdmin(ctx, req)) return rec;
+  const user = await sessionUser(ctx, req);
+  if (!user || user.customerId !== rec.customer_id) throw err(404, 'Order not found.');
+  return rec;
+}
+async function handleOrderAction(ctx, req, id, action) {
+  if (action) await rateLimit(ctx, req, 'order-actions', 30);
+  const rec = await ownOrder(ctx, req, id);
+  if (!action) {
+    const st = await supplierCall(ctx, 'status', { order: rec.supplier_order_id });
+    await ctx.db.prepare(`UPDATE orders SET status=COALESCE(?,status),
+      remains=COALESCE(?,remains), start_count=COALESCE(?,start_count),
+      charge_usd=COALESCE(?,charge_usd), updated_at=? WHERE id=?`)
+      .bind(st.status || null, st.remains !== undefined ? Number(st.remains) : null,
+        st.start_count !== undefined ? Number(st.start_count) : null,
+        st.charge !== undefined ? Number.parseFloat(st.charge) : null, nowIso(), id).run();
+  } else if (action === 'cancel') {
+    await supplierCall(ctx, 'cancel', { order: rec.supplier_order_id });
+    if (rec.price_kobo && !rec.refunded_kobo) {
+      await creditWallet(ctx, { customerId: rec.customer_id, amountKobo: rec.price_kobo,
+        reference: 'order-cancel-refund:' + rec.id, channel: 'wallet', event: 'order.refund_cancel' });
+      await ctx.db.prepare('UPDATE orders SET refunded_kobo=? WHERE id=?').bind(rec.price_kobo, id).run();
+    }
+    await ctx.db.prepare("UPDATE orders SET status='Canceled', remains=0, updated_at=? WHERE id=?")
+      .bind(nowIso(), id).run();
+  } else if (action === 'refill') {
+    const result = await supplierCall(ctx, 'refill', { order: rec.supplier_order_id });
+    await ctx.db.prepare('UPDATE orders SET refill_order_id=?, updated_at=? WHERE id=?')
+      .bind(result.refill !== undefined ? Number(result.refill) : rec.refill_order_id, nowIso(), id).run();
+  }
+  const fresh = await ctx.db.prepare('SELECT * FROM orders WHERE id=?').bind(id).first();
+  return json(ctx, req, 200, orderOut(fresh));
+}
+async function handleFundCard(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 30);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  const amountNgn = Number(body.amountNgn);
+  if (!Number.isFinite(amountNgn) || amountNgn < ctx.c.minFund || amountNgn > ctx.c.maxFund) {
+    throw bad(`amountNgn must be between ${ctx.c.minFund} and ${ctx.c.maxFund}.`);
+  }
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const amountKobo = Math.round(amountNgn * 100);
+  const reference = 'ZRV-FUND-' + randHex(8).toUpperCase();
+  const initBody = { email: user.email, amount: amountKobo, currency: 'NGN', reference,
+    channels: ['card'], metadata: { customerId: user.customerId, purpose: 'wallet_fund' } };
+  if (ctx.c.paystackCallback) initBody.callback_url = ctx.c.paystackCallback;
+  const init = await paystackCall(ctx, 'POST', '/transaction/initialize', initBody);
+  return json(ctx, req, 201, { reference, authorizationUrl: init.authorization_url,
+    accessCode: init.access_code, amountNgn: amountKobo / 100, customerId: user.customerId });
+}
+async function handleFundVirtualAccount(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 30);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  let wallet = await getWalletRow(ctx, user.customerId);
+  if (wallet.virtual_account_json) {
+    const va = JSON.parse(wallet.virtual_account_json);
+    if (va.accountNumber) {
+      return json(ctx, req, 200, { customerId: user.customerId, email: user.email, virtualAccount: va, existing: true });
+    }
+  }
+  let customerCode = wallet.paystack_customer_code;
+  if (!customerCode) {
+    const custBody = { email: user.email, metadata: { customerId: user.customerId } };
+    if (typeof body.firstName === 'string') custBody.first_name = body.firstName.slice(0, 100);
+    if (typeof body.lastName === 'string') custBody.last_name = body.lastName.slice(0, 100);
+    if (typeof body.phone === 'string') custBody.phone = body.phone.slice(0, 30);
+    const customer = await paystackCall(ctx, 'POST', '/customer', custBody);
+    customerCode = customer.customer_code;
+    await ctx.db.prepare('UPDATE wallets SET paystack_customer_code=? WHERE customer_id=?')
+      .bind(customerCode, user.customerId).run();
+  }
+  const dvaBody = { customer: customerCode };
+  if (ctx.c.paystackDvaBank) dvaBody.preferred_bank = ctx.c.paystackDvaBank;
+  const dva = await paystackCall(ctx, 'POST', '/dedicated_account', dvaBody);
+  const va = { accountNumber: String(dva.account_number || ''), accountName: dva.account_name || null,
+    bankName: (dva.bank && dva.bank.name) || null, bankSlug: (dva.bank && dva.bank.slug) || null };
+  await ctx.db.prepare('UPDATE wallets SET virtual_account_json=?, updated_at=? WHERE customer_id=?')
+    .bind(JSON.stringify(va), nowIso(), user.customerId).run();
+  return json(ctx, req, 201, { customerId: user.customerId, email: user.email, virtualAccount: va,
+    pending: !va.accountNumber,
+    note: va.accountNumber ? 'Transfer to this account number; wallet credits automatically.'
+      : 'Virtual account is being created; it will appear here once Paystack confirms.' });
+}
+async function handlePaystackWebhook(ctx, req) {
+  const raw = await req.text();
+  if (!ctx.c.paystackSecret) throw err(503, 'Paystack not configured: set PAYSTACK_SECRET_KEY secret.');
+  if (!await verifyPaystackSignature(raw, req.headers.get('x-paystack-signature'), ctx.c.paystackSecret)) {
+    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  }
+  let payload; try { payload = JSON.parse(raw); } catch { throw bad('Webhook body must be JSON.'); }
+  const event = payload.event || '', data = payload.data || {};
+  if (event === 'dedicatedaccount.assign.success') {
+    const customer = data.customer || {};
+    const customerId = await resolveCustomer(ctx,
+      { paystackCustomerCode: customer.customer_code, email: customer.email });
+    if (customerId) {
+      const va = { accountNumber: String(data.account_number || ''), accountName: data.account_name || null,
+        bankName: (data.bank && data.bank.name) || null, bankSlug: (data.bank && data.bank.slug) || null };
+      await ensureWallet(ctx, customerId, customer.email);
+      await ctx.db.prepare(`UPDATE wallets SET virtual_account_json=?,
+        paystack_customer_code=COALESCE(paystack_customer_code,?), updated_at=? WHERE customer_id=?`)
+        .bind(JSON.stringify(va), customer.customer_code || null, nowIso(), customerId).run();
+    }
+    return json(ctx, req, 200, { received: true, event });
+  }
+  if (event === 'charge.success') {
+    const reference = data.reference;
+    if (!reference) return json(ctx, req, 200, { received: true, ignored: 'no reference' });
+    const verified = await paystackCall(ctx, 'GET', `/transaction/verify/${encodeURIComponent(reference)}`);
+    if (!verified || verified.status !== 'success' || verified.reference !== reference ||
+        (verified.currency && verified.currency !== 'NGN')) {
+      return json(ctx, req, 200, { received: true, ignored: 'not successful' });
+    }
+    const amountKobo = Number(verified.amount);
+    if (!Number.isInteger(amountKobo) || amountKobo <= 0 || amountKobo > ctx.c.maxFund * 100 * 10) {
+      return json(ctx, req, 200, { received: true, ignored: 'bad amount' });
+    }
+    const customer = verified.customer || data.customer || {};
+    const metadata = verified.metadata || data.metadata || {};
+    const auth = verified.authorization || data.authorization || {};
+    const metaId = metadata.customerId && validCustomerId(metadata.customerId) ? metadata.customerId : null;
+    const result = await creditWallet(ctx, { customerId: metaId, email: customer.email || null,
+      paystackCustomerCode: customer.customer_code || null,
+      accountNumber: auth.receiver_account_number || null, amountKobo, reference,
+      channel: verified.channel || data.channel || null, event });
+    if (result.credited) {
+      await ctx.notify(`💰 Zorva wallet funded: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
+        `by ${result.wallet.customer_id} (${verified.channel || data.channel || 'paystack'}). ` +
+        `New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${reference}`);
+    } else if (result.unclaimed) {
+      await ctx.notify(`⚠️ Zorva: unclaimed Paystack credit ₦${(amountKobo / 100).toLocaleString('en-NG')} ref ${reference}.`);
+    }
+    return json(ctx, req, 200, { received: true, credited: result.credited, duplicate: Boolean(result.duplicate) });
+  }
+  return json(ctx, req, 200, { received: true, ignored: event || 'unknown' });
+}
+async function handleFundCrypto(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 30);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const invoice = await createCryptoInvoice(ctx, { customerId: user.customerId, email: user.email,
+    amountUsd: body.amountUsd, amountNgn: body.amountNgn, network: body.network || body.chain });
+  return json(ctx, req, 201, invoice);
+}
+async function handleCreateTicket(ctx, req) {
+  await rateLimit(ctx, req, 'support', 10);
+  const body = await readJson(req);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Request body must be a JSON object.');
+  if (body.website) throw bad('Invalid submission.'); // honeypot
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name || name.length > 100) throw bad('name is required (max 100 chars).');
+  if (!validEmail(body.email)) throw bad('A valid email is required.');
+  const email = normEmail(body.email);
+  const message = typeof body.message === 'string' ? body.message.trim() : '';
+  if (message.length < 5) throw bad('message is required (at least 5 chars).');
+  if (message.length > 4000) throw bad('message is too long (max 4000 chars).');
+  if ((message.match(/https?:\/\//g) || []).length > 3) throw bad('Too many links in message.');
+  let category = normalizeCategory(body.category);
+  if (category === null) throw bad(`Unknown category. Use one of: ${Object.keys(CATEGORIES).join(', ')}.`);
+  if (category === 'other') category = detectCategory(message) || 'other';
+  let orderId = null;
+  if (body.orderId) {
+    orderId = String(body.orderId).trim();
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(orderId)) throw bad('orderId format is invalid.');
+  }
+  const recent = await ctx.db.prepare(
+    'SELECT COUNT(*) AS n FROM support_tickets WHERE email=? AND created_at>?')
+    .bind(email, new Date(ctx.now() - 3600000).toISOString()).first();
+  if (recent.n >= 5) throw err(429, 'Too many tickets from this email in the last hour.');
+  const id = 'ZRV-SUP-' + randHex(8).toUpperCase();
+  const autoReply = faqAnswer(category);
+  const t = nowIso();
+  const messages = [{ from: 'customer', body: message, at: t }, { from: 'system', body: autoReply, at: t }];
+  await ctx.db.prepare(`INSERT INTO support_tickets(id,name,email,order_id,category,priority,status,
+    messages_json,created_at,updated_at) VALUES(?,?,?,?,?,?, 'open',?,?,?)`)
+    .bind(id, name, email, orderId, category, CATEGORIES[category].priority,
+      JSON.stringify(messages), t, t).run();
+  await ctx.notify(`🎫 Zorva support ticket ${id} [${CATEGORIES[category].priority}] ${CATEGORIES[category].label}\n` +
+    `From: ${name} <${email}>${orderId ? ` · Order ${orderId}` : ''}\n${message.slice(0, 800)}`);
+  const row = await ctx.db.prepare('SELECT * FROM support_tickets WHERE id=?').bind(id).first();
+  return json(ctx, req, 201, { ...ticketOut(row), autoReply });
+}
+
+// Telegram Subscribers: fulfilled manually by Braham via Telegram ads.
+// Public form -> D1 row + Telegram alert (notify no-ops until secrets set).
+async function handleManualRequest(ctx, req) {
+  await rateLimit(ctx, req, 'manual-request', 10);
+  const body = await readJson(req);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Request body must be a JSON object.');
+  if (body.website) throw bad('Invalid submission.'); // honeypot
+  const channel = typeof body.channel === 'string' ? body.channel.trim() : '';
+  if (!channel || channel.length > 300) throw bad('channel is required (max 300 chars).');
+  if (!/^(@[A-Za-z0-9_]{3,64}|https?:\/\/(t\.me|telegram\.me)\/[A-Za-z0-9_+/-]+)$/i.test(channel)) {
+    throw bad('channel must be a t.me link or @username.');
+  }
+  const target = typeof body.target === 'number' ? body.target
+    : (/^\d+$/.test(String(body.target || '').trim()) ? Number(body.target) : NaN);
+  if (!Number.isInteger(target) || target < 100 || target > 1000000) {
+    throw bad('target must be a whole number between 100 and 1000000.');
+  }
+  let current = null;
+  if (body.current !== undefined && body.current !== null && String(body.current).trim() !== '') {
+    current = typeof body.current === 'number' ? body.current
+      : (/^\d+$/.test(String(body.current).trim()) ? Number(body.current) : NaN);
+    if (!Number.isInteger(current) || current < 0 || current > 100000000) {
+      throw bad('current must be a whole number (0 or more).');
+    }
+  }
+  const contact = typeof body.contact === 'string' ? body.contact.trim() : '';
+  if (!contact || contact.length > 120) throw bad('contact is required (max 120 chars).');
+  const notes = typeof body.notes === 'string' ? body.notes.trim() : '';
+  if (notes.length > 500) throw bad('notes is too long (max 500 chars).');
+  if ((notes.match(/https?:\/\//g) || []).length > 2) throw bad('Too many links in notes.');
+  let id = typeof body.ref === 'string' ? body.ref.trim().toUpperCase() : '';
+  if (id && !/^ZRV-TG-[A-Z0-9]{4,16}$/.test(id)) throw bad('ref format is invalid.');
+  if (!id) id = 'ZRV-TG-' + randHex(4).toUpperCase();
+  const existing = await ctx.db.prepare('SELECT id FROM manual_requests WHERE id=?').bind(id).first();
+  if (existing) return json(ctx, req, 200, { id, ref: id, status: 'received', duplicate: true });
+  const t = nowIso();
+  await ctx.db.prepare(`INSERT INTO manual_requests(id,type,channel,target,current_subscribers,
+    contact,notes,status,alert_sent,created_at) VALUES(?,'telegram_subscribers',?,?,?,?,?,'received',0,?)`)
+    .bind(id, channel, target, current, contact, notes || null, t).run();
+  const alert = await ctx.notify(`📣 Zorva Telegram Subscribers request ${id}\n` +
+    `Channel: ${channel}\nTarget: ${target.toLocaleString('en-US')} subscribers` +
+    `\nEstimated price: ${(target * 200).toLocaleString('en-US')} credits (launch, normally ${(target * 300).toLocaleString('en-US')} credits)` +
+    (current !== null ? `\nCurrent: ${current.toLocaleString('en-US')}` : '') +
+    (notes ? `\nTopic: ${notes}` : '') +
+    `\nContact: ${contact}\nFulfil manually via Telegram ads, then message the customer.`);
+  if (alert && alert.sent) {
+    await ctx.db.prepare('UPDATE manual_requests SET alert_sent=1 WHERE id=?').bind(id).run();
+  }
+  return json(ctx, req, 201, { id, ref: id, status: 'received', alertSent: Boolean(alert && alert.sent) });
+}
+
+// ---------- virtual numbers (GrizzlySMS, SMS-Activate-compatible) ----------
+// No GRIZZLY_API_KEY secret = Coming soon mode: catalogue reports
+// configured:false and buys are refused. Never fake a sale.
+const VN_BLOCKED = /\b(bank|banking|government|gov|tax|passport|visa|mastercard|paypal|wise|revolut|coinbase|binance)\b/i;
+const vnConfigured = (ctx) => Boolean(ctx.c.grizzlyApiKey || ctx.c.fivesimApiKey);
+// Nigeria retail ceilings (credits) for headline routes, audit 2026-12-24.
+// Cap at 90% of ceiling, but never below cost x1.25 (fees/FX guardrail).
+const VN_CEILINGS = { '16:wa': 532, '16:tg': 532, '187:tg': 760, '187:wa': 2280 };
+function vnPriceCredits(ctx, costUsd, country, service) {
+  const costCredits = costUsd * ctx.c.usdNgnRate;
+  let raw = costCredits * ctx.c.vnMarkup;
+  const ceiling = VN_CEILINGS[`${country}:${service}`];
+  if (ceiling) raw = Math.min(raw, Math.max(ceiling * 0.9, costCredits * 1.25));
+  return Math.max(ctx.c.vnFloorCredits, Math.ceil(raw / 10) * 10);
+}
+async function grizzlyCall(ctx, action, params = {}) {
+  if (!vnConfigured(ctx)) throw err(503, 'Virtual Numbers coming soon.');
+  const qs = new URLSearchParams({ api_key: ctx.c.grizzlyApiKey, action,
+    ...Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')) });
+  let res;
+  try {
+    res = await ctx.fetchImpl(`${ctx.c.grizzlyBaseUrl}?${qs}`, { headers: { 'User-Agent': 'Zorva/1.0' } });
+  } catch (e) { throw err(502, 'Could not reach number supplier. Try again.'); }
+  const text = (await res.text()).trim();
+  if (!res.ok) throw err(502, 'Number supplier unavailable. Try again.');
+  return text;
+}
+const GRIZZLY_ERRORS = {
+  BAD_KEY: 'Number supplier not configured correctly.', NO_KEY: 'Number supplier not configured correctly.',
+  NO_NUMBERS: 'No numbers available for that country/service right now. Try another.',
+  NO_BALANCE: 'Numbers temporarily unavailable. Try again later.',
+  BAD_SERVICE: 'Unknown service.', BAD_COUNTRY: 'Unknown country.',
+  WRONG_SERVICE: 'Unknown service.', WRONG_COUNTRY: 'Unknown country.',
+  NO_ACTIVATION: 'Activation not found at supplier.',
+  EARLY_CANCEL_DENIED: 'Too early to cancel — wait a few minutes, or wait for the code.',
+  SERVICE_UNAVAILABLE_REGION: 'Numbers temporarily unavailable.',
+};
+function grizzlyError(text) {
+  const code = String(text || '').split(':')[0].trim().toUpperCase();
+  if (!GRIZZLY_ERRORS[code]) return null;
+  const e = err(code === 'EARLY_CANCEL_DENIED' ? 409 : 502, GRIZZLY_ERRORS[code]);
+  e.supplierCode = code; return e;
+}
+async function vnCacheGet(ctx, key) {
+  const row = await ctx.db.prepare('SELECT fetched_at, json FROM vn_cache WHERE key=?').bind(key).first();
+  if (row && ctx.now() - row.fetched_at < 600000) { try { return JSON.parse(row.json); } catch { return null; } }
+  return null;
+}
+async function vnCachePut(ctx, key, value) {
+  await ctx.db.prepare(`INSERT INTO vn_cache(key,fetched_at,json) VALUES(?,?,?)
+    ON CONFLICT(key) DO UPDATE SET fetched_at=excluded.fetched_at, json=excluded.json`)
+    .bind(key, ctx.now(), JSON.stringify(value)).run();
+}
+// Normalise Grizzly's loose JSON: arrays or id-keyed objects, eng/name fields.
+function vnNormList(raw, kind) {
+  let data; try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return []; }
+  const out = [];
+  const push = (code, name) => {
+    code = String(code ?? '').trim(); name = String(name ?? code).trim();
+    if (code && !VN_BLOCKED.test(name) && !VN_BLOCKED.test(code)) out.push({ code, name });
+  };
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      if (!item || typeof item !== 'object') continue;
+      if (kind === 'countries') push(item.id ?? item.code ?? item.country, item.eng ?? item.name ?? item.english ?? item.country);
+      else push(item.code ?? item.id ?? item.service, item.name ?? item.eng ?? item.service);
+    }
+  } else if (data && typeof data === 'object') {
+    for (const [k, v] of Object.entries(data)) {
+      if (v && typeof v === 'object') {
+        if (kind === 'countries') push(v.id ?? k, v.eng ?? v.name ?? v.english ?? k);
+        else push(v.code ?? k, v.name ?? v.eng ?? k);
+      } else push(k, v);
+    }
+  }
+  const seen = new Set();
+  return out.filter((x) => !seen.has(x.code) && seen.add(x.code))
+    .sort((a, b) => a.name.localeCompare(b.name)).slice(0, 3000);
+}
+
+// ---------- 5sim backup supplier (failover behind Grizzly) ----------
+// No FIVESIM_API_KEY secret = inactive. REST protocol, Bearer auth.
+const fivesimConfigured = (ctx) => Boolean(ctx.c.fivesimApiKey);
+const VN_COUNTRY_ALIAS = { '187': 'usa', '16': 'england', '73': 'brazil', '22': 'india', '1': 'ukraine' };
+const VN_SERVICE_ALIAS = { wa: 'whatsapp', tg: 'telegram', ig: 'instagram', fb: 'facebook',
+  go: 'google', ub: 'uber', lf: 'tiktok', tw: 'twitter' };
+const vnSlug = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function fivesimRoute(country, countryName, service, serviceName) {
+  let c = VN_COUNTRY_ALIAS[country] || vnSlug(countryName);
+  if (c === 'unitedkingdom' || c === 'uk' || c === 'greatbritain') c = 'england';
+  if (c === 'unitedstates' || c === 'unitedstatesofamerica' || c === 'us') c = 'usa';
+  let p = VN_SERVICE_ALIAS[service] || vnSlug(serviceName) || vnSlug(service);
+  if (p === 'x') p = 'twitter';
+  return (c && p) ? { country: c, product: p } : null;
+}
+async function fivesimCall(ctx, path) {
+  if (!fivesimConfigured(ctx)) throw err(503, '5sim backup not configured.');
+  let res;
+  try {
+    res = await ctx.fetchImpl(ctx.c.fivesimBaseUrl + path, {
+      headers: { Authorization: 'Bearer ' + ctx.c.fivesimApiKey,
+        Accept: 'application/json', 'User-Agent': 'Zorva/1.0' } });
+  } catch { throw err(502, 'Could not reach backup number supplier.'); }
+  const text = (await res.text()).trim();
+  let data; try { data = JSON.parse(text); } catch { data = null; }
+  if (!res.ok || !data || typeof data !== 'object') {
+    throw err(502, 'Backup number supplier unavailable: ' + (text.slice(0, 80) || res.status));
+  }
+  return data;
+}
+// Cheapest 5sim operator with a published delivery rate >=20% (missing rate
+// = poor/unknown, a trap) and cost within maxCostUsd. Null if none.
+async function fivesimQuote(ctx, route, maxCostUsd) {
+  const data = await fivesimCall(ctx,
+    `/guest/prices?country=${encodeURIComponent(route.country)}&product=${encodeURIComponent(route.product)}`);
+  const ops = data?.[route.country]?.[route.product];
+  if (!ops || typeof ops !== 'object') return null;
+  let best = null;
+  for (const [operator, v] of Object.entries(ops)) {
+    const cost = Number(v?.cost), count = Number(v?.count), rate = Number(v?.rate);
+    if (!Number.isFinite(cost) || cost <= 0 || cost > maxCostUsd) continue;
+    if (Number.isFinite(count) && count <= 0) continue;
+    if (!Number.isFinite(rate) || rate < 20) continue;
+    if (!best || cost < best.costUsd) best = { operator, costUsd: cost, count, rate };
+  }
+  return best;
+}
+async function fivesimBuy(ctx, route, maxCostUsd) {
+  const q = await fivesimQuote(ctx, route, maxCostUsd);
+  if (!q) throw err(502, 'No numbers available for that country/service right now. Try another.');
+  const data = await fivesimCall(ctx,
+    `/user/buy/activation/${encodeURIComponent(route.country)}/${encodeURIComponent(q.operator)}/${encodeURIComponent(route.product)}`);
+  if (!data.id || !data.phone) throw err(502, 'Backup number supplier unavailable. Try again.');
+  return { activationId: String(data.id), phoneNumber: String(data.phone),
+    costUsd: Number(data.price) || q.costUsd };
+}
+async function fivesimCheck(ctx, row) {
+  const data = await fivesimCall(ctx, `/user/check/${encodeURIComponent(row.supplier_activation_id)}`);
+  const code = data?.sms?.[0]?.code;
+  if (code) return { code: String(code) };
+  if (['CANCELED', 'TIMEOUT', 'BANNED'].includes(String(data?.status || '').toUpperCase())) {
+    return { cancelled: true };
+  }
+  return {};
+}
+async function fivesimFinish(ctx, row) {
+  try { await fivesimCall(ctx, `/user/finish/${encodeURIComponent(row.supplier_activation_id)}`); } catch { /* best effort */ }
+}
+async function fivesimCancel(ctx, row) {
+  await fivesimCall(ctx, `/user/cancel/${encodeURIComponent(row.supplier_activation_id)}`);
+}
+async function vnCatalog(ctx) {
+  let countries = await vnCacheGet(ctx, 'countries');
+  let services = await vnCacheGet(ctx, 'services');
+  if (!countries) {
+    const text = await grizzlyCall(ctx, 'getCountries');
+    const e = grizzlyError(text); if (e) throw e;
+    countries = vnNormList(text, 'countries'); await vnCachePut(ctx, 'countries', countries);
+  }
+  if (!services) {
+    const text = await grizzlyCall(ctx, 'getServicesList');
+    const e = grizzlyError(text); if (e) throw e;
+    services = vnNormList(text, 'services'); await vnCachePut(ctx, 'services', services);
+  }
+  return { countries, services };
+}
+// getPrices shape varies: {country:{service:{cost,count}}} etc. Find the
+// cheapest cost/count pair anywhere in the payload.
+function vnParsePrice(text) {
+  let data; try { data = JSON.parse(text); } catch { return null; }
+  let best = null;
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    const cost = Number(node.cost ?? node.price);
+    const count = Number(node.count ?? node.quantity ?? node.available);
+    if (Number.isFinite(cost) && cost > 0 && (!Number.isFinite(count) || count > 0)) {
+      if (!best || cost < best.costUsd) best = { costUsd: cost, count: Number.isFinite(count) ? count : null };
+    }
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(data);
+  return best;
+}
+async function vnQuote(ctx, country, service) {
+  const key = `price:${country}:${service}`;
+  const cached = await vnCacheGet(ctx, key);
+  if (cached) return cached;
+  const text = await grizzlyCall(ctx, 'getPrices', { country, service });
+  const e = grizzlyError(text); if (e) throw e;
+  const parsed = vnParsePrice(text);
+  if (!parsed) throw err(404, 'No numbers available for that country/service right now. Try another.');
+  const quote = { country, service, costUsd: parsed.costUsd, count: parsed.count,
+    priceCredits: vnPriceCredits(ctx, parsed.costUsd, country, service) };
+  await vnCachePut(ctx, key, quote);
+  return quote;
+}
+const vnOrderOut = (r) => ({ id: r.id, country: r.country, countryName: r.country_name,
+  service: r.service, serviceName: r.service_name, phoneNumber: r.phone_number,
+  smsCode: r.sms_code, priceCredits: r.price_credits,
+  refundedCredits: Math.round((r.refunded_kobo || 0) / 100), status: r.status,
+  expiresAt: new Date(r.expires_at_ms).toISOString(),
+  createdAt: new Date(r.created_at_ms).toISOString() });
+async function vnRefund(ctx, row, reason) {
+  if (row.refunded_kobo >= row.price_kobo) return false;
+  const amount = row.price_kobo - (row.refunded_kobo || 0);
+  await creditWallet(ctx, { customerId: row.customer_id, amountKobo: amount,
+    reference: 'vn-refund:' + row.id, channel: 'wallet', event: 'vn.refund_' + reason });
+  await ctx.db.prepare('UPDATE vn_orders SET refunded_kobo=?, updated_at=? WHERE id=?')
+    .bind(row.price_kobo, nowIso(), row.id).run();
+  row.refunded_kobo = row.price_kobo;
+  return true;
+}
+async function vnSetStatus(ctx, row, status) {
+  await ctx.db.prepare('UPDATE vn_orders SET status=?, updated_at=? WHERE id=?')
+    .bind(status, nowIso(), row.id).run();
+  row.status = status;
+}
+// Poll supplier once for a waiting order; capture code or expire+refund.
+async function vnPoll(ctx, row) {
+  if (row.status !== 'waiting' || !row.supplier_activation_id) return row;
+  const is5 = row.supplier === '5sim';
+  const check = async () => {
+    if (is5) return fivesimCheck(ctx, row);
+    const text = await grizzlyCall(ctx, 'getStatus', { id: row.supplier_activation_id });
+    const ok = text.match(/^STATUS_OK:(.+)$/);
+    if (ok) return { code: ok[1].trim() };
+    if (/^STATUS_CANCEL/.test(text)) return { cancelled: true };
+    return {};
+  };
+  if (ctx.now() >= row.expires_at_ms) {
+    // One last check before refunding — code may have just landed.
+    try { const r = await check(); if (r.code) return vnComplete(ctx, row, r.code); }
+    catch { /* fall through to refund */ }
+    try {
+      if (is5) await fivesimCancel(ctx, row);
+      else await grizzlyCall(ctx, 'setStatus', { id: row.supplier_activation_id, status: 8 });
+    } catch { /* best effort */ }
+    await vnRefund(ctx, row, 'no_code');
+    await vnSetStatus(ctx, row, 'refunded');
+    return row;
+  }
+  const r = await check();
+  if (r.code) return vnComplete(ctx, row, r.code);
+  if (r.cancelled) {
+    await vnRefund(ctx, row, 'supplier_cancel');
+    await vnSetStatus(ctx, row, 'refunded');
+  }
+  return row;
+}
+async function vnComplete(ctx, row, code) {
+  await ctx.db.prepare('UPDATE vn_orders SET sms_code=?, status=?, updated_at=? WHERE id=?')
+    .bind(code, 'completed', nowIso(), row.id).run();
+  row.sms_code = code; row.status = 'completed';
+  try {
+    if (row.supplier === '5sim') await fivesimFinish(ctx, row);
+    else await grizzlyCall(ctx, 'setStatus', { id: row.supplier_activation_id, status: 6 });
+  } catch { /* best effort */ }
+  return row;
+}
+async function pollVirtualNumbers(ctx) {
+  if (!vnConfigured(ctx) || !ctx.db) return { checked: 0, completed: 0, refunded: 0 };
+  const rows = (await ctx.db.prepare(
+    "SELECT * FROM vn_orders WHERE status='waiting' ORDER BY expires_at_ms LIMIT 20").all()).results || [];
+  let completed = 0, refunded = 0;
+  for (const row of rows) {
+    try {
+      const before = row.status;
+      await vnPoll(ctx, row);
+      if (row.status === 'completed' && before !== 'completed') completed++;
+      if (row.status === 'refunded' && before !== 'refunded') refunded++;
+    } catch (e) { console.error('[zorva-worker] vn poll', row.id, e.message); }
+  }
+  return { checked: rows.length, completed, refunded };
+}
+function vnValidateCode(v, label) {
+  const s = String(v ?? '').trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(s)) throw bad(`${label} is invalid.`);
+  if (VN_BLOCKED.test(s)) throw bad('That service is not available.');
+  return s;
+}
+async function handleVnCatalog(ctx, req) {
+  if (!vnConfigured(ctx)) {
+    return json(ctx, req, 200, { configured: false, comingSoon: true, countries: [], services: [] });
+  }
+  await rateLimit(ctx, req, 'vn-catalog', 60);
+  const { countries, services } = await vnCatalog(ctx);
+  return json(ctx, req, 200, { configured: true, comingSoon: false, countries, services });
+}
+async function handleVnPrice(ctx, req, url) {
+  if (!vnConfigured(ctx)) return json(ctx, req, 200, { configured: false, comingSoon: true });
+  await rateLimit(ctx, req, 'vn-price', 120);
+  const country = vnValidateCode(url.searchParams.get('country'), 'country');
+  const service = vnValidateCode(url.searchParams.get('service'), 'service');
+  const q = await vnQuote(ctx, country, service);
+  return json(ctx, req, 200, { configured: true, country, service,
+    priceCredits: q.priceCredits, available: q.count });
+}
+async function handleVnBuy(ctx, req) {
+  await rateLimit(ctx, req, 'vn-buy', 20);
+  const user = await requireUser(ctx, req);
+  if (!vnConfigured(ctx)) throw err(503, 'Virtual Numbers coming soon.');
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  const country = vnValidateCode(body.country, 'country');
+  const service = vnValidateCode(body.service, 'service');
+  const countryName = typeof body.countryName === 'string' ? body.countryName.slice(0, 80) : null;
+  const serviceName = typeof body.serviceName === 'string' ? body.serviceName.slice(0, 80) : null;
+  if (VN_BLOCKED.test(countryName || '') || VN_BLOCKED.test(serviceName || '')) {
+    throw bad('That service is not available.');
+  }
+  const idem = String(req.headers.get('idempotency-key') || body.idempotencyKey || '').trim();
+  if (idem && !/^[A-Za-z0-9._-]{8,80}$/.test(idem)) throw bad('Idempotency-Key format is invalid.');
+  if (idem) {
+    const prev = await ctx.db.prepare('SELECT * FROM vn_orders WHERE customer_id=? AND idempotency_key=?')
+      .bind(user.customerId, idem).first();
+    if (prev) return json(ctx, req, 200, vnOrderOut(prev));
+  }
+  const active = await ctx.db.prepare(
+    "SELECT COUNT(*) AS n FROM vn_orders WHERE customer_id=? AND status='waiting'")
+    .bind(user.customerId).first();
+  if (active.n >= 3) throw err(429, 'You already have 3 numbers waiting for codes. Finish or cancel one first.');
+  const quote = await vnQuote(ctx, country, service);
+  const priceCredits = quote.priceCredits;
+  const priceKobo = priceCredits * 100;
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const id = 'ZRV-VN-' + randHex(6).toUpperCase();
+  const t = ctx.now();
+  try {
+    await ctx.db.prepare(`INSERT INTO vn_orders(id,customer_id,idempotency_key,country,country_name,
+      service,service_name,cost_usd,price_credits,price_kobo,status,created_at_ms,expires_at_ms,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,'created',?,?,?)`)
+      .bind(id, user.customerId, idem || null, country, countryName, service, serviceName,
+        quote.costUsd, priceCredits, priceKobo, t, t + ctx.c.vnExpiryMin * 60000, nowIso()).run();
+  } catch (e) {
+    if (idem && /UNIQUE|constraint/i.test(e.message)) {
+      const prev = await ctx.db.prepare('SELECT * FROM vn_orders WHERE customer_id=? AND idempotency_key=?')
+        .bind(user.customerId, idem).first();
+      if (prev) return json(ctx, req, 200, vnOrderOut(prev));
+    }
+    throw e;
+  }
+  const row = await ctx.db.prepare('SELECT * FROM vn_orders WHERE id=?').bind(id).first();
+  const debit = await debitWallet(ctx, { customerId: user.customerId, amountKobo: priceKobo,
+    reference: 'vn-order:' + id, channel: 'wallet', event: 'vn.debit' });
+  if (!debit.debited) {
+    await vnSetStatus(ctx, row, 'failed');
+    throw err(402, `Insufficient wallet balance: need ${priceCredits.toLocaleString('en-US')} credits, ` +
+      `have ${Math.floor((debit.balanceKobo || 0) / 100).toLocaleString('en-US')}. Fund your wallet first.`);
+  }
+  let activationId, phoneNumber, supplier = 'grizzly', costUsd = quote.costUsd;
+  try {
+    if (!ctx.c.grizzlyApiKey) throw err(502, 'Primary number supplier not configured.');
+    const text = await grizzlyCall(ctx, 'getNumber',
+      { country, service, maxPrice: quote.costUsd });
+    const m = text.match(/^ACCESS_NUMBER:([^:]+):(.+)$/);
+    if (!m) throw grizzlyError(text) || err(502, 'Number supplier unavailable. Try again.');
+    activationId = m[1].trim(); phoneNumber = m[2].trim();
+  } catch (grizzlyErr) {
+    // Failover to 5sim backup if configured and route maps; only at a cost
+    // that keeps the already-debited price profitable (cost <= price/1.15).
+    const route = fivesimConfigured(ctx)
+      ? fivesimRoute(country, countryName, service, serviceName) : null;
+    if (!route) {
+      await vnRefund(ctx, row, 'supplier_failed');
+      await vnSetStatus(ctx, row, 'failed');
+      if (isBalanceError(grizzlyErr)) await alertBalanceFailure(ctx, 'grizzly', 'GrizzlySMS', `Number order ${id} could not be placed.`);
+      throw grizzlyErr;
+    }
+    try {
+      const maxCostUsd = priceCredits / (ctx.c.usdNgnRate * 1.15);
+      const bought = await fivesimBuy(ctx, route, maxCostUsd);
+      activationId = bought.activationId; phoneNumber = bought.phoneNumber;
+      supplier = '5sim'; costUsd = bought.costUsd;
+    } catch (e) {
+      await vnRefund(ctx, row, 'supplier_failed');
+      await vnSetStatus(ctx, row, 'failed');
+      if (isBalanceError(grizzlyErr)) await alertBalanceFailure(ctx, 'grizzly', 'GrizzlySMS', `Number order ${id} could not be placed.`);
+      if (isBalanceError(e)) await alertBalanceFailure(ctx, 'fivesim', '5sim', `Number order ${id} could not be placed.`);
+      throw e;
+    }
+  }
+  await ctx.db.prepare(`UPDATE vn_orders SET supplier=?, cost_usd=?,
+    supplier_activation_id=?, phone_number=?, status='waiting', updated_at=? WHERE id=?`)
+    .bind(supplier, costUsd, activationId, phoneNumber, nowIso(), id).run();
+  const fresh = await ctx.db.prepare('SELECT * FROM vn_orders WHERE id=?').bind(id).first();
+  await ctx.notify(`📱 Zorva virtual number sold ${id}: ${serviceName || service} / ${countryName || country} ` +
+    `for ${priceCredits.toLocaleString('en-US')} credits by ${user.customerId}.`);
+  return json(ctx, req, 201, vnOrderOut(fresh));
+}
+async function ownVnOrder(ctx, req, id) {
+  const user = await requireUser(ctx, req);
+  const row = await ctx.db.prepare('SELECT * FROM vn_orders WHERE id=?').bind(id).first();
+  if (!row || row.customer_id !== user.customerId) throw err(404, 'Number order not found.');
+  return row;
+}
+async function handleVnGet(ctx, req, id) {
+  await rateLimit(ctx, req, 'vn-poll', 240);
+  let row = await ownVnOrder(ctx, req, id);
+  if (row.status === 'waiting') row = await vnPoll(ctx, row);
+  return json(ctx, req, 200, vnOrderOut(row));
+}
+async function handleVnList(ctx, req) {
+  const user = await requireUser(ctx, req);
+  const rows = (await ctx.db.prepare(
+    'SELECT * FROM vn_orders WHERE customer_id=? ORDER BY created_at_ms DESC LIMIT 20')
+    .bind(user.customerId).all()).results || [];
+  return json(ctx, req, 200, { orders: rows.map(vnOrderOut) });
+}
+async function handleVnCancel(ctx, req, id) {
+  await rateLimit(ctx, req, 'vn-cancel', 30);
+  let row = await ownVnOrder(ctx, req, id);
+  if (row.status === 'completed') throw err(409, 'Code already received — this number cannot be cancelled.');
+  if (row.status !== 'waiting') return json(ctx, req, 200, vnOrderOut(row));
+  row = await vnPoll(ctx, row); // may complete or expire+refund first
+  if (row.status !== 'waiting') return json(ctx, req, 200, vnOrderOut(row));
+  if (row.supplier === '5sim') {
+    await fivesimCancel(ctx, row);
+  } else {
+    const text = await grizzlyCall(ctx, 'setStatus', { id: row.supplier_activation_id, status: 8 });
+    if (!/^ACCESS_CANCEL/.test(text)) throw grizzlyError(text) || err(502, 'Cancel failed. Try again.');
+  }
+  await vnRefund(ctx, row, 'cancel');
+  await vnSetStatus(ctx, row, 'cancelled');
+  return json(ctx, req, 200, vnOrderOut(row));
+}
+
+// ---------- supplier balance monitor ----------
+// Cron polls supplier balances (hourly gate), Telegram-alerts Braham on
+// low crossing (repeat max daily while low), recovery, and a daily 08:00
+// WAT summary. No auto-funding: no payment method is stored anywhere, so
+// top-ups stay manual — alerts just make sure he never finds out late.
+async function supplierBalances(ctx) {
+  const out = [];
+  const jobs = [];
+  if (ctx.c.supplierApiKey) jobs.push(['smmgen', 'SMMGen', ctx.c.balAlertSmmgen, async () => {
+    const d = await supplierCall(ctx, 'balance');
+    return { balance: Number.parseFloat(d.balance), currency: d.currency || 'USD' }; }]);
+  if (ctx.c.grizzlyApiKey) jobs.push(['grizzly', 'GrizzlySMS', ctx.c.balAlertGrizzly, async () => {
+    const text = await grizzlyCall(ctx, 'getBalance');
+    const m = String(text).match(/ACCESS_BALANCE:([0-9.]+)/);
+    if (!m) throw grizzlyError(text) || err(502, 'Grizzly balance unreadable');
+    return { balance: Number.parseFloat(m[1]), currency: 'USD' }; }]);
+  if (ctx.c.fivesimApiKey) jobs.push(['fivesim', '5sim', ctx.c.balAlertFivesim, async () => {
+    const d = await fivesimCall(ctx, '/user/profile');
+    return { balance: Number.parseFloat(d.balance), currency: d.currency || 'RUB' }; }]);
+  for (const [key, label, threshold, fn] of jobs) {
+    try { const r = await fn();
+      out.push({ supplier: key, label, threshold, ...r, low: Number.isFinite(r.balance) && r.balance < threshold });
+    } catch (e) { out.push({ supplier: key, label, threshold, error: e.message }); }
+  }
+  return out;
+}
+const fmtBal = (b) => b.error ? `${b.label}: check failed (${b.error})`
+  : `${b.label}: ${b.currency === 'USD' ? '$' : ''}${Number(b.balance).toFixed(2)}${b.currency === 'USD' ? '' : ' ' + b.currency}${b.low ? ' ⚠️ LOW' : ''}`;
+async function pollSupplierBalances(ctx, force = false) {
+  if (!ctx.db) return { skipped: 'no db' };
+  const now = ctx.now();
+  const wat = new Date(now + 3600000); // Africa/Lagos = UTC+1, no DST
+  const todayWat = wat.toISOString().slice(0, 10);
+  const summaryDue = wat.getUTCHours() >= 8;
+  const meta = await ctx.db.prepare(
+    "SELECT * FROM supplier_balance_state WHERE supplier='_meta'").first().catch(() => null);
+  const lastCheck = meta ? meta.checked_at_ms : 0;
+  const summarySent = meta && meta.last_summary_date === todayWat;
+  if (!force && now - lastCheck < ctx.c.balPollMin * 60000 && !(summaryDue && !summarySent)) {
+    return { skipped: 'interval', nextInMin: Math.ceil((ctx.c.balPollMin * 60000 - (now - lastCheck)) / 60000) };
+  }
+  const balances = await supplierBalances(ctx);
+  const alerts = [];
+  for (const b of balances) {
+    if (b.error || !Number.isFinite(b.balance)) continue;
+    const prev = await ctx.db.prepare('SELECT * FROM supplier_balance_state WHERE supplier=?')
+      .bind(b.supplier).first();
+    const wasLow = prev && prev.low === 1;
+    const lastAlert = prev ? prev.last_alert_at_ms : 0;
+    let alertAt = lastAlert;
+    if (b.low && (!wasLow || now - lastAlert >= 24 * 3600000)) {
+      await ctx.notify(`⚠️ Zorva supplier balance LOW\n${fmtBal(b)} (alert under $${b.threshold})\n` +
+        `Top up ${b.label} soon or orders will start failing.`);
+      alerts.push(b.supplier + ':low'); alertAt = now;
+    } else if (!b.low && wasLow) {
+      await ctx.notify(`✅ Zorva supplier balance recovered\n${fmtBal(b)}`);
+      alerts.push(b.supplier + ':recovered'); alertAt = now;
+    }
+    await ctx.db.prepare(`INSERT INTO supplier_balance_state(supplier,balance,currency,low,
+      checked_at_ms,last_alert_at_ms,updated_at) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(supplier) DO UPDATE SET balance=excluded.balance,currency=excluded.currency,
+      low=excluded.low,checked_at_ms=excluded.checked_at_ms,
+      last_alert_at_ms=excluded.last_alert_at_ms,updated_at=excluded.updated_at`)
+      .bind(b.supplier, b.balance, b.currency, b.low ? 1 : 0, now, alertAt, nowIso()).run();
+  }
+  let summary = false;
+  if (balances.length && summaryDue && !summarySent) {
+    await ctx.notify(`📊 Zorva supplier balances (daily)\n` + balances.map(fmtBal).join('\n') +
+      `\nTop up any LOW supplier. No auto-funding — manual top-up only.`);
+    summary = true;
+  }
+  await ctx.db.prepare(`INSERT INTO supplier_balance_state(supplier,checked_at_ms,last_summary_date,updated_at)
+    VALUES('_meta',?,?,?) ON CONFLICT(supplier) DO UPDATE SET checked_at_ms=excluded.checked_at_ms,
+    last_summary_date=COALESCE(excluded.last_summary_date,supplier_balance_state.last_summary_date),
+    updated_at=excluded.updated_at`)
+    .bind(now, summary ? todayWat : null, nowIso()).run();
+  return { checked: balances.length, balances, alerts, summary };
+}
+// Immediate alert when a real order fails for supplier balance (throttled 1h).
+async function alertBalanceFailure(ctx, supplier, label, detail) {
+  try {
+    const key = 'fail:' + supplier; const now = ctx.now();
+    const prev = await ctx.db.prepare('SELECT * FROM supplier_balance_state WHERE supplier=?').bind(key).first();
+    if (prev && now - prev.last_alert_at_ms < 3600000) return;
+    await ctx.notify(`🚨 Zorva order FAILED — ${label} balance\n${detail}\nTop up ${label} now; customer was refunded.`);
+    await ctx.db.prepare(`INSERT INTO supplier_balance_state(supplier,checked_at_ms,last_alert_at_ms,updated_at)
+      VALUES(?,?,?,?) ON CONFLICT(supplier) DO UPDATE SET checked_at_ms=excluded.checked_at_ms,
+      last_alert_at_ms=excluded.last_alert_at_ms,updated_at=excluded.updated_at`)
+      .bind(key, now, now, nowIso()).run();
+  } catch { /* alerting must never break orders */ }
+}
+const isBalanceError = (e) => e && (e.supplierCode === 'NO_BALANCE' ||
+  /insufficient|not enough|no balance|low balance|balance.*(low|insufficient)|funds/i.test(e.message || ''));
+
+
+async function route(ctx, req) {
+  const url = new URL(req.url);
+  const p = url.pathname;
+  const m = req.method;
+  if (m === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(ctx, req) });
+  if (['POST', 'PATCH'].includes(m) && p !== '/api/paystack/webhook' &&
+      !String(req.headers.get('content-type') || '').includes('application/json')) {
+    throw err(415, 'Content-Type must be application/json.');
+  }
+  if (m === 'GET' && p === '/') {
+    return json(ctx, req, 200, { ok: true, service: 'zorva-worker', endpoints: [
+      'GET /api/health', 'POST /api/auth/register', 'POST /api/auth/login',
+      'GET /api/auth/google/start', 'GET /api/auth/google/callback',
+      'POST /api/auth/logout', 'GET /api/auth/me', 'GET /api/services',
+      'GET /api/balance (admin)', 'GET /api/admin/supplier-balances (admin)', 'POST /api/orders', 'GET /api/orders', 'GET /api/orders/:id',
+      'POST /api/orders/:id/cancel', 'POST /api/orders/:id/refill',
+      'POST /api/wallet/fund/card', 'POST /api/wallet/fund/virtual-account',
+      'POST /api/wallet/fund/crypto', 'GET /api/wallet/fund/crypto/:id',
+      'GET /api/wallet/me', 'GET /api/wallet/:customerId',
+      'POST /api/paystack/webhook', 'POST /api/support/tickets', 'POST /api/manual-request',
+      'GET /api/virtual-numbers/catalog', 'GET /api/virtual-numbers/price',
+      'POST /api/virtual-numbers/orders', 'GET /api/virtual-numbers/orders',
+      'GET /api/virtual-numbers/orders/:id', 'POST /api/virtual-numbers/orders/:id/cancel',
+      'GET /api/support/tickets/:id?email=',
+      'GET /api/admin/support/tickets', 'PATCH /api/admin/support/tickets/:id'] });
+  }
+  if (m === 'GET' && p === '/api/health') {
+    return json(ctx, req, 200, { ok: true, service: 'zorva-worker',
+      db: { configured: Boolean(ctx.db) },
+      supplier: { configured: Boolean(ctx.c.supplierApiKey) },
+      paystack: { configured: Boolean(ctx.c.paystackSecret) },
+      google: { configured: Boolean(ctx.c.googleClientId && ctx.c.googleClientSecret) },
+      crypto: { configured: Object.values(ctx.c.chains).some((c) => c.address),
+        networks: Object.values(ctx.c.chains).filter((c) => c.address)
+          .map((c) => ({ network: c.key, label: c.label, contract: c.contract })) },
+      support: { adminConfigured: Boolean(ctx.c.adminToken && ctx.c.adminToken.length >= 16),
+        categories: Object.keys(CATEGORIES) },
+      telegramAlerts: { configured: Boolean(ctx.c.telegramToken && ctx.c.telegramChat) },
+      virtualNumbers: { configured: vnConfigured(ctx),
+        grizzly: Boolean(ctx.c.grizzlyApiKey), fivesim: fivesimConfigured(ctx) },
+      supplierBalances: { pollMinutes: ctx.c.balPollMin, dailySummaryWat: '08:00',
+        thresholds: { smmgenUsd: ctx.c.balAlertSmmgen, grizzlyUsd: ctx.c.balAlertGrizzly,
+          fivesim: ctx.c.balAlertFivesim } } });
+  }
+  needDb(ctx);
+  await rateLimit(ctx, req, 'global', 600);
+  if (m === 'POST' && p === '/api/auth/register') return handleRegister(ctx, req);
+  if (m === 'POST' && p === '/api/auth/login') return handleLogin(ctx, req);
+  if (m === 'GET' && p === '/api/auth/google/start') return handleGoogleStart(ctx, req);
+  if (m === 'GET' && p === '/api/auth/google/callback') return handleGoogleCallback(ctx, req, url);
+  if (m === 'POST' && p === '/api/auth/logout') {
+    const auth = req.headers.get('authorization') || '';
+    if (auth.startsWith('Bearer ')) {
+      await ctx.db.prepare('DELETE FROM sessions WHERE token_hash=?')
+        .bind(await sha256Hex(auth.slice(7).trim())).run();
+    }
+    return json(ctx, req, 200, { ok: true });
+  }
+  if (m === 'GET' && p === '/api/auth/me') {
+    const user = await requireUser(ctx, req);
+    return json(ctx, req, 200, { customerId: user.customerId, email: user.email });
+  }
+  if (m === 'GET' && p === '/api/services') {
+    const all = await getServices(ctx);
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const category = (url.searchParams.get('category') || '').trim().toLowerCase();
+    const limit = Math.min(200, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 60));
+    const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset'), 10) || 0);
+    let list = all.filter((s) => s.max > 0);
+    if (category) list = list.filter((s) => s.category.toLowerCase().includes(category) || s.name.toLowerCase().includes(category));
+    if (q) { const terms = q.split(/\s+/); list = list.filter((s) => { const h = (s.name + ' ' + s.category).toLowerCase(); return terms.every((t) => h.includes(t)); }); }
+    if (!q && !category) {
+      const rank = (s) => { const h = (s.name + ' ' + s.category).toLowerCase();
+        const keys = ['instagram followers','instagram likes','youtube views','tiktok views','twitter views','x views','telegram members','facebook followers'];
+        const i = keys.findIndex((k) => h.includes(k)); return i < 0 ? 99 : i; };
+      list = [...list].sort((a, b) => rank(a) - rank(b) || a.rateNgn - b.rateNgn);
+    }
+    return json(ctx, req, 200, { services: list.slice(offset, offset + limit), total: list.length,
+      limit, offset, currency: 'NGN', fetchedAt: nowIso() });
+  }
+  if (m === 'GET' && p === '/api/balance') {
+    await requireAdmin(ctx, req);
+    return json(ctx, req, 200, await supplierCall(ctx, 'balance'));
+  }
+  if (m === 'GET' && p === '/api/admin/supplier-balances') {
+    await requireAdmin(ctx, req);
+    return json(ctx, req, 200, await pollSupplierBalances(ctx, true));
+  }
+  if (m === 'POST' && p === '/api/orders') return handleCreateOrder(ctx, req);
+  if (m === 'GET' && p === '/api/orders') return handleListOrders(ctx, req, url);
+  if (m === 'POST' && p === '/api/wallet/fund/card') return handleFundCard(ctx, req);
+  if (m === 'POST' && p === '/api/wallet/fund/virtual-account') return handleFundVirtualAccount(ctx, req);
+  if (m === 'POST' && p === '/api/paystack/webhook') return handlePaystackWebhook(ctx, req);
+  if (m === 'POST' && p === '/api/wallet/fund/crypto') return handleFundCrypto(ctx, req);
+  let match = p.match(/^\/api\/wallet\/fund\/crypto\/([^/]+)$/);
+  if (match && m === 'GET') {
+    const inv = await getInvoiceRow(ctx, decodeURIComponent(match[1]));
+    if (!inv) throw err(404, 'Crypto invoice not found.');
+    if (!isAdmin(ctx, req)) {
+      const user = await sessionUser(ctx, req);
+      if (!user || user.customerId !== inv.customer_id) throw err(404, 'Crypto invoice not found.');
+    }
+    if (inv.status === 'pending' && ctx.now() > inv.expires_at_ms) {
+      await ctx.db.prepare("UPDATE crypto_invoices SET status='expired' WHERE id=?").bind(inv.id).run();
+      inv.status = 'expired';
+    }
+    return json(ctx, req, 200, publicInvoice(ctx, inv));
+  }
+  if (m === 'POST' && p === '/api/support/tickets') return handleCreateTicket(ctx, req);
+  if (m === 'POST' && p === '/api/manual-request') return handleManualRequest(ctx, req);
+  if (m === 'GET' && p === '/api/virtual-numbers/catalog') return handleVnCatalog(ctx, req);
+  if (m === 'GET' && p === '/api/virtual-numbers/price') return handleVnPrice(ctx, req, url);
+  if (m === 'POST' && p === '/api/virtual-numbers/orders') return handleVnBuy(ctx, req);
+  if (m === 'GET' && p === '/api/virtual-numbers/orders') return handleVnList(ctx, req);
+  match = p.match(/^\/api\/virtual-numbers\/orders\/([^/]+)(\/cancel)?$/);
+  if (match && m === 'GET' && !match[2]) return handleVnGet(ctx, req, decodeURIComponent(match[1]));
+  if (match && m === 'POST' && match[2]) return handleVnCancel(ctx, req, decodeURIComponent(match[1]));
+  match = p.match(/^\/api\/support\/tickets\/([^/]+)$/);
+  if (match && m === 'GET') {
+    await rateLimit(ctx, req, 'ticket-read', 60);
+    const row = await ctx.db.prepare('SELECT * FROM support_tickets WHERE id=?')
+      .bind(decodeURIComponent(match[1])).first();
+    const email = url.searchParams.get('email') || '';
+    if (!row || row.email !== normEmail(email)) throw err(404, 'Ticket not found for that id + email.');
+    return json(ctx, req, 200, ticketOut(row));
+  }
+  if (m === 'GET' && p === '/api/admin/support/tickets') {
+    await requireAdmin(ctx, req);
+    const status = url.searchParams.get('status'), category = url.searchParams.get('category');
+    if (status && !TICKET_STATUSES.includes(status)) throw bad(`Unknown status. Use: ${TICKET_STATUSES.join(', ')}.`);
+    const cat = category ? normalizeCategory(category) : null;
+    if (category && !cat) throw bad('Unknown category.');
+    const lim = Math.min(200, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 50));
+    const off = Math.max(0, Number.parseInt(url.searchParams.get('offset'), 10) || 0);
+    const where = [], binds = [];
+    if (status) { where.push('status=?'); binds.push(status); }
+    if (cat) { where.push('category=?'); binds.push(cat); }
+    const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
+    const total = (await ctx.db.prepare(`SELECT COUNT(*) AS n FROM support_tickets ${clause}`)
+      .bind(...binds).first()).n;
+    const rows = (await ctx.db.prepare(
+      `SELECT * FROM support_tickets ${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .bind(...binds, lim, off).all()).results || [];
+    return json(ctx, req, 200, { total, tickets: rows.map(ticketOut) });
+  }
+  match = p.match(/^\/api\/admin\/support\/tickets\/([^/]+)$/);
+  if (match && (m === 'GET' || m === 'PATCH')) {
+    await requireAdmin(ctx, req);
+    const id = decodeURIComponent(match[1]);
+    const row = await ctx.db.prepare('SELECT * FROM support_tickets WHERE id=?').bind(id).first();
+    if (!row) throw err(404, `Ticket ${id} not found.`);
+    if (m === 'GET') return json(ctx, req, 200, ticketOut(row));
+    const body = await readJson(req);
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    if (message.length > 4000) throw bad('message is too long (max 4000 chars).');
+    let status = body.status;
+    if (status !== undefined && !TICKET_STATUSES.includes(status)) throw bad(`Unknown status. Use: ${TICKET_STATUSES.join(', ')}.`);
+    if (status === undefined && message) status = 'answered';
+    if (body.priority !== undefined && !['low', 'medium', 'high', 'urgent'].includes(body.priority)) throw bad('Unknown priority.');
+    if (!message && status === undefined && body.priority === undefined) throw bad('Provide message, status and/or priority.');
+    const messages = JSON.parse(row.messages_json);
+    const t = nowIso();
+    if (message) messages.push({ from: 'support', body: message, at: t });
+    await ctx.db.prepare(`UPDATE support_tickets SET messages_json=?, status=?, priority=?,
+      first_response_at=COALESCE(first_response_at,?), resolved_at=?, updated_at=? WHERE id=?`)
+      .bind(JSON.stringify(messages), status || row.status, body.priority || row.priority,
+        message ? t : null,
+        (status === 'resolved' || status === 'closed') ? t : (status ? null : row.resolved_at),
+        t, id).run();
+    const fresh = await ctx.db.prepare('SELECT * FROM support_tickets WHERE id=?').bind(id).first();
+    return json(ctx, req, 200, ticketOut(fresh));
+  }
+  if (m === 'GET' && p === '/api/wallet/me') {
+    const user = await requireUser(ctx, req);
+    await ensureWallet(ctx, user.customerId, user.email, user.id);
+    return json(ctx, req, 200, await publicWallet(ctx, user.customerId));
+  }
+  match = p.match(/^\/api\/wallet\/([^/]+)$/);
+  if (match && m === 'GET') {
+    await rateLimit(ctx, req, 'wallet-read', 120);
+    const id = decodeURIComponent(match[1]);
+    if (!validCustomerId(id)) throw bad('customerId format is invalid.');
+    if (!isAdmin(ctx, req)) {
+      const user = await sessionUser(ctx, req);
+      if (!user || user.customerId !== id) throw err(404, 'Wallet not found.');
+    }
+    return json(ctx, req, 200, await publicWallet(ctx, id));
+  }
+  match = p.match(/^\/api\/orders\/([^/]+)(?:\/(cancel|refill))?$/);
+  if (match) {
+    const id = decodeURIComponent(match[1]);
+    if (m === 'GET' && !match[2]) return handleOrderAction(ctx, req, id, null);
+    if (m === 'POST' && match[2]) return handleOrderAction(ctx, req, id, match[2]);
+  }
+  throw err(404, 'No such endpoint.');
+}
+
+export function createHandler(env, deps) {
+  const ctx = makeCtx(env, deps);
+  return {
+    async fetch(req) {
+      try { return await route(ctx, req); }
+      catch (e) {
+        const status = e && Number.isInteger(e.status) ? e.status : 500;
+        console.error(`[zorva-worker] ${req.method} ${new URL(req.url).pathname} -> ${status} ${e.message}`);
+        return json(ctx, req, status, { error: status >= 500 && !e.status ? 'Internal server error' : e.message },
+          e.retryAfter ? { 'Retry-After': String(e.retryAfter) } : {});
+      }
+    },
+    async scheduled() {
+      const crypto = await pollCrypto(ctx);
+      let virtualNumbers = null, supplierBalances = null;
+      try { virtualNumbers = await pollVirtualNumbers(ctx); }
+      catch (e) { virtualNumbers = { error: e.message }; }
+      try { supplierBalances = await pollSupplierBalances(ctx); }
+      catch (e) { supplierBalances = { error: e.message }; }
+      return { ...crypto, virtualNumbers, supplierBalances };
+    },
+  };
+}
+export { pollCrypto, pollSupplierBalances, makeCtx, creditWallet, debitWallet, CHAINS };
+
+export default {
+  async fetch(req, env, execCtx) { return createHandler(env).fetch(req); },
+  async scheduled(event, env, execCtx) {
+    const ctx = makeCtx(env);
+    execCtx.waitUntil(Promise.all([pollCrypto(ctx), pollVirtualNumbers(ctx),
+      pollSupplierBalances(ctx).catch((e) => ({ error: e.message }))]).then(
+      ([crypto, virtualNumbers, supplierBalances]) => ({ ...crypto, virtualNumbers, supplierBalances })).then(
+      (r) => console.log('[zorva-worker] cron poll', JSON.stringify(r)),
+      (e) => console.error('[zorva-worker] cron poll failed', e.message)));
+  },
+};

@@ -5,3 +5,11 @@ backend/data-manual/
 backend/data-test*/
 node_modules/
 *.log
+
+worker/.env
+*.key
+*.pem
+.dev.vars
+.wrangler/
+__pycache__/
+*.pyc

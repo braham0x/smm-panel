@@ -34,6 +34,7 @@ class PaystackClient {
         headers: {
           Authorization: `Bearer ${this.secretKey}`,
           'Content-Type': 'application/json',
+          'User-Agent': 'ZorvaBackend/1.0',
         },
         body: body === undefined ? undefined : JSON.stringify(body),
       });

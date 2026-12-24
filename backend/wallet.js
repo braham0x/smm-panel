@@ -26,7 +26,7 @@ class WalletStore {
   }
 
   save(state) {
-    const tmp = this.file + '.tmp';
+    const tmp = this.file + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
     fs.renameSync(tmp, this.file);
   }
@@ -82,7 +82,7 @@ class WalletStore {
       throw new Error('credit: amountKobo must be a positive integer');
     }
     const state = this.load();
-    if (state.processedReferences[reference]) {
+    if (Object.prototype.hasOwnProperty.call(state.processedReferences, reference)) {
       const prev = state.processedReferences[reference];
       return { credited: false, duplicate: true, wallet: prev.customerId ? state.wallets[prev.customerId] : null };
     }
@@ -116,10 +116,34 @@ class WalletStore {
     return { credited: true, duplicate: false, wallet };
   }
 
+  // Debit for an order. Idempotent by reference; never overdraws.
+  debit({ customerId, amountKobo, reference, channel, event }) {
+    if (!reference) throw new Error('debit: reference is required');
+    if (!Number.isInteger(amountKobo) || amountKobo <= 0) throw new Error('debit: amountKobo must be a positive integer');
+    const state = this.load();
+    if (Object.prototype.hasOwnProperty.call(state.processedReferences, reference)) {
+      const prev = state.processedReferences[reference];
+      return { debited: false, duplicate: true, wallet: prev.customerId ? state.wallets[prev.customerId] : null };
+    }
+    const wallet = state.wallets[customerId];
+    if (!wallet || wallet.balanceKobo < amountKobo) {
+      return { debited: false, duplicate: false, insufficient: true,
+        balanceKobo: wallet ? wallet.balanceKobo : 0, wallet: wallet || null };
+    }
+    wallet.balanceKobo -= amountKobo;
+    wallet.updatedAt = new Date().toISOString();
+    wallet.transactions.push({ reference, type: 'debit', amountKobo,
+      channel: channel || null, event: event || null,
+      balanceAfterKobo: wallet.balanceKobo, at: new Date().toISOString() });
+    state.processedReferences[reference] = { customerId, amountKobo, at: new Date().toISOString() };
+    this.save(state);
+    return { debited: true, duplicate: false, wallet };
+  }
+
   setPaystackCustomer(customerId, email, customerCode) {
     const state = this.load();
     const w = this.ensureWallet(state, customerId, email);
-    if (customerCode) w.paystackCustomerCode = customerCode;
+    if (customerCode && !w.paystackCustomerCode) w.paystackCustomerCode = customerCode;
     w.updatedAt = new Date().toISOString();
     this.save(state);
     return w;
@@ -128,7 +152,7 @@ class WalletStore {
   setVirtualAccount(customerId, email, va, paystackCustomerCode) {
     const state = this.load();
     const w = this.ensureWallet(state, customerId, email);
-    if (paystackCustomerCode) w.paystackCustomerCode = paystackCustomerCode;
+    if (paystackCustomerCode && !w.paystackCustomerCode) w.paystackCustomerCode = paystackCustomerCode;
     if (va) {
       w.virtualAccount = {
         accountNumber: String(va.account_number || va.accountNumber || ''),

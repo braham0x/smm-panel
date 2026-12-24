@@ -189,8 +189,8 @@ async function main() {
     const r = await req('GET', '/api/health');
     eq(r.status, 200, 'status');
     eq(r.data.paystack.configured, true, 'paystack configured');
-    eq(r.data.supplier.name, 'smmgen', 'supplier name default');
-    eq(r.data.supplier.apiUrl, 'https://my.smmgen.com/api/v2', 'supplier url default');
+    eq(r.data.supplier.configured, false, 'supplier not configured in this test');
+    ok(!JSON.stringify(r.data).includes('smmgen.com'), 'supplier url not leaked in health');
     ok(!JSON.stringify(r.data).includes(SECRET), 'secret not in health');
   });
 
@@ -215,7 +215,7 @@ async function main() {
     const raw = JSON.stringify({ event: 'charge.success', data: { reference: cardRef, amount: 200000 } });
     const r = await req('POST', '/api/paystack/webhook', raw, { 'x-paystack-signature': 'bad' });
     eq(r.status, 401, 'status');
-    const w = await req('GET', '/api/wallet/user1');
+    const w = await req('GET', '/api/wallet/user1?email=user1@example.com');
     eq(w.data.balanceKobo, 0, 'balance still 0');
   });
 
@@ -223,7 +223,7 @@ async function main() {
     const r = await signedWebhook({ event: 'charge.success',
       data: { reference: cardRef, amount: 200000, channel: 'card' } });
     eq(r.status, 200, 'status'); eq(r.data.credited, true, 'credited');
-    const w = await req('GET', '/api/wallet/user1');
+    const w = await req('GET', '/api/wallet/user1?email=user1@example.com');
     eq(w.data.balanceKobo, 200000, 'kobo'); eq(w.data.balanceNgn, 2000, 'ngn');
   });
 
@@ -231,7 +231,7 @@ async function main() {
     const r = await signedWebhook({ event: 'charge.success',
       data: { reference: cardRef, amount: 200000, channel: 'card' } });
     eq(r.data.duplicate, true, 'duplicate');
-    const w = await req('GET', '/api/wallet/user1');
+    const w = await req('GET', '/api/wallet/user1?email=user1@example.com');
     eq(w.data.balanceKobo, 200000, 'balance unchanged');
   });
 
@@ -256,7 +256,7 @@ async function main() {
     const r = await signedWebhook({ event: 'charge.success',
       data: { reference: 'DVA-REF-1', amount: 500000, channel: 'dedicated_nuban' } });
     eq(r.data.credited, true, 'credited');
-    const w = await req('GET', '/api/wallet/user1');
+    const w = await req('GET', '/api/wallet/user1?email=user1@example.com');
     eq(w.data.balanceNgn, 7000, 'balance 2000+5000');
     eq(w.data.transactions.length, 2, 'two ledger entries');
   });
@@ -267,7 +267,7 @@ async function main() {
         bank: { name: 'Wema Bank', slug: 'wema-bank' },
         customer: { email: 'user1@example.com', customer_code: 'CUS_test123' } } });
     eq(r.status, 200, 'status');
-    const w = await req('GET', '/api/wallet/user1');
+    const w = await req('GET', '/api/wallet/user1?email=user1@example.com');
     eq(w.data.balanceNgn, 7000, 'balance unchanged');
   });
 

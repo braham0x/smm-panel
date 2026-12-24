@@ -83,26 +83,65 @@ fs.mkdirSync(config.dataDir, { recursive: true });
 
 // ---------- helpers ----------
 
-function corsHeaders() {
-  return {
-    'Access-Control-Allow-Origin': config.corsOrigin,
+const ALLOWED_ORIGINS = String(config.corsOrigin || '')
+  .split(',').map((x) => x.trim()).filter(Boolean);
+function corsHeaders(req) {
+  const origin = req && req.headers && req.headers.origin;
+  const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, Idempotency-Key',
+    'Vary': 'Origin',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Cache-Control': 'no-store',
   };
+  // Never '*' in production config default; reflect only allowlisted origins.
+  if (origin && ALLOWED_ORIGINS.includes(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  } else if (ALLOWED_ORIGINS.includes('*') && process.env.NODE_ENV !== 'production') {
+    headers['Access-Control-Allow-Origin'] = '*';
+  }
+  return headers;
 }
 
-function sendJson(res, status, obj) {
+// Simple in-memory per-IP rate limiter (single-instance backend).
+const rateBuckets = new Map();
+function rateLimit(req, bucket, limit, windowMs) {
+  const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+  const key = bucket + ':' + ip;
+  const now = Date.now();
+  const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= limit) {
+    throw Object.assign(new Error('Too many requests. Try again later.'),
+      { status: 429, retryAfter: Math.ceil((windowMs - (now - hits[0])) / 1000) });
+  }
+  hits.push(now);
+  rateBuckets.set(key, hits);
+  if (rateBuckets.size > 10000) { // bound memory under IP-spray
+    for (const [k, v] of rateBuckets) if (!v.length || now - v[v.length-1] > windowMs) rateBuckets.delete(k);
+  }
+}
+function isAdminRequest(req) {
+  if (!config.adminToken || config.adminToken.length < 16) return false;
+  const auth = req.headers.authorization || '';
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7) : req.headers['x-admin-token'];
+  return isAdminToken(provided, config.adminToken);
+}
+
+function sendJson(res, status, obj, req) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
-    ...corsHeaders(),
+    ...corsHeaders(req),
     'Content-Type': 'application/json',
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
 }
 
-function sendError(res, status, message) {
-  sendJson(res, status, { error: message });
+function sendError(res, status, message, req) {
+  sendJson(res, status, { error: message }, req);
 }
 
 function badRequest(message) {
@@ -119,14 +158,17 @@ function loadOrders() {
 }
 
 function saveOrders(orders) {
-  fs.writeFileSync(ORDERS_FILE, JSON.stringify(orders, null, 2));
+  const tmp = ORDERS_FILE + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(orders, null, 2));
+  fs.renameSync(tmp, ORDERS_FILE);
 }
 
-function newOrderId() {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  let s = '';
-  for (let i = 0; i < 6; i++) s += chars[Math.floor(Math.random() * chars.length)];
-  return 'SMM-' + s;
+function newOrderId(existing) {
+  for (let i = 0; i < 20; i++) {
+    const id = 'ZRV-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+    if (!existing || !existing.some((o) => o.id === id)) return id;
+  }
+  throw new Error('Could not allocate order id');
 }
 
 // Returns a client, or null when no API key is configured yet.
@@ -164,7 +206,8 @@ function paystackNotConfiguredError() {
 
 function validateCustomerId(v) {
   const id = typeof v === 'string' ? v.trim() : '';
-  if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(id) ||
+      ['__proto__', 'constructor', 'prototype'].includes(id.toLowerCase())) {
     throw badRequest('customerId is required (letters, numbers, . _ - ; max 64 chars).');
   }
   return id;
@@ -240,8 +283,9 @@ function validateOrderInput(body, services) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw badRequest('Request body must be a JSON object.');
   }
-  const serviceId = Number.parseInt(body.service, 10);
-  if (!Number.isInteger(serviceId)) {
+  const serviceId = typeof body.service === 'number' ? body.service
+    : (/^\d+$/.test(String(body.service || '').trim()) ? Number(body.service) : NaN);
+  if (!Number.isInteger(serviceId) || serviceId <= 0) {
     throw badRequest('service must be a service id number.');
   }
   const svc = services.find((s) => s.service === serviceId);
@@ -249,10 +293,16 @@ function validateOrderInput(body, services) {
   const link = typeof body.link === 'string' ? body.link.trim() : '';
   if (!link) throw badRequest('link is required.');
   if (link.length > 2048) throw badRequest('link is too long.');
-  if (!/^(@[A-Za-z0-9._-]+|https?:\/\/\S+)$/.test(link)) {
-    throw badRequest('link must be a full URL (https://...) or an @username.');
+  if (!/^@[A-Za-z0-9._-]+$/.test(link)) {
+    let u;
+    try { u = new URL(link); } catch { throw badRequest('link must be a full URL (https://...) or an @username.'); }
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password ||
+        /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1)/i.test(u.hostname)) {
+      throw badRequest('link must be a public http(s) URL or an @username.');
+    }
   }
-  const quantity = Number.parseInt(body.quantity, 10);
+  const quantity = typeof body.quantity === 'number' ? body.quantity
+    : (/^\d+$/.test(String(body.quantity || '').trim()) ? Number(body.quantity) : NaN);
   if (!Number.isInteger(quantity)) {
     throw badRequest('quantity must be a whole number.');
   }
@@ -301,16 +351,11 @@ async function readJsonBody(req) {
 
 // ---------- route handlers ----------
 
-async function handleHealth(_req, res) {
+async function handleHealth(req, res) {
   sendJson(res, 200, {
     ok: true,
     service: 'smm-panel-backend',
-    supplier: {
-      name: config.supplierName,
-      apiUrl: config.supplierApiUrl,
-      format: config.supplierApiFormat,
-      configured: Boolean(config.supplierApiKey),
-    },
+    supplier: { configured: Boolean(config.supplierApiKey) },
     paystack: { configured: Boolean(config.paystackSecretKey) },
     crypto: {
       configured: cryptoPayments.configured,
@@ -322,60 +367,107 @@ async function handleHealth(_req, res) {
       categories: Object.keys(CATEGORIES),
     },
     telegramAlerts: { configured: notifier.enabled },
-  });
+  }, req);
 }
 
-async function handleServices(_req, res) {
+async function handleServices(req, res) {
   const services = await getServices();
-  sendJson(res, 200, { services, currency: 'NGN', fetchedAt: new Date().toISOString() });
+  sendJson(res, 200, { services, currency: 'NGN', fetchedAt: new Date().toISOString() }, req);
 }
 
-async function handleBalance(_req, res) {
+async function handleBalance(req, res) {
+  requireAdmin(req);
   const supplier = supplierOrNull();
   if (!supplier) throw notConfiguredError();
   const result = await supplier.balance();
-  sendJson(res, 200, result);
+  sendJson(res, 200, result, req);
+}
+
+// Retail price for an order, computed server-side from the synced
+// catalogue. Client-sent prices are never trusted.
+function orderPriceKobo(svc, quantity) {
+  return Math.ceil((svc.rateNgn * quantity) / 1000) * 100;
+}
+
+function assertOrderAccess(req, rec, url) {
+  if (isAdminRequest(req)) return;
+  const cid = (url && url.searchParams.get('customerId')) || req.headers['x-customer-id'];
+  if (rec.customerId && cid && cid === rec.customerId) return;
+  throw Object.assign(new Error('Order not found.'), { status: 404 });
 }
 
 async function handleCreateOrder(req, res) {
+  rateLimit(req, 'orders', 20, 3600 * 1000);
   const supplier = supplierOrNull();
   if (!supplier) throw notConfiguredError();
   const body = await readJsonBody(req);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Request body must be a JSON object.');
+  const customerId = validateCustomerId(body.customerId);
   const services = await getServices();
   const { svc, link, quantity } = validateOrderInput(body, services);
+  const priceKobo = orderPriceKobo(svc, quantity);
+  if (!Number.isInteger(priceKobo) || priceKobo <= 0) throw badRequest('Service has no valid price.');
 
-  const placed = await supplier.add(svc.service, link, quantity);
-  if (!placed || placed.order === undefined) {
-    throw new SupplierError('Supplier did not return an order id', 502);
+  const idemRaw = req.headers['idempotency-key'] || body.idempotencyKey || '';
+  const idem = String(idemRaw).trim();
+  if (idem && !/^[A-Za-z0-9._-]{8,80}$/.test(idem)) throw badRequest('Idempotency-Key format is invalid.');
+  const orders0 = loadOrders();
+  if (idem) {
+    const prev = orders0.find((o) => o.customerId === customerId && o.idempotencyKey === idem);
+    if (prev) return sendJson(res, 200, prev, req);
+  }
+
+  // Debit first (idempotent by debit reference); refund if supplier fails.
+  // No debit = no order. This closes the free-order hole.
+  const orderId = newOrderId(orders0);
+  const debit = walletStore.debit({
+    customerId, amountKobo: priceKobo,
+    reference: 'order:' + orderId, channel: 'wallet', event: 'order.debit',
+  });
+  if (!debit.debited) {
+    throw Object.assign(new Error(
+      `Insufficient wallet balance: need ₦${(priceKobo/100).toLocaleString('en-NG')}, ` +
+      `have ₦${((debit.balanceKobo||0)/100).toLocaleString('en-NG')}. Fund your wallet first.`),
+      { status: 402 });
+  }
+  let placed;
+  try {
+    placed = await supplier.add(svc.service, link, quantity);
+    if (!placed || placed.order === undefined) {
+      throw new SupplierError('Supplier did not return an order id', 502);
+    }
+  } catch (e) {
+    walletStore.credit({ customerId, amountKobo: priceKobo,
+      reference: 'order-refund:' + orderId, channel: 'wallet', event: 'order.refund_supplier_failed' });
+    throw e;
   }
   const chargeUsd = placed.charge !== undefined
-    ? Number.parseFloat(placed.charge)
-    : (svc.rateUsd * quantity) / 1000;
-
+    ? Number.parseFloat(placed.charge) : (svc.rateUsd * quantity) / 1000;
   const record = {
-    id: newOrderId(),
+    id: orderId,
+    customerId,
+    idempotencyKey: idem || null,
     supplierOrderId: Number(placed.order),
     service: svc.service,
     serviceName: svc.name,
-    link,
-    quantity,
+    link, quantity,
     chargeUsd: Number.isFinite(chargeUsd) ? chargeUsd : null,
-    chargeNgn: Number.isFinite(chargeUsd) ? priceNgn(chargeUsd) : null,
-    status: 'Pending',
-    remains: quantity,
-    startCount: null,
+    chargeNgn: priceKobo / 100,
+    priceKobo,
+    refundedKobo: 0,
+    status: 'Pending', remains: quantity, startCount: null,
     contact: typeof body.contact === 'string' ? body.contact.slice(0, 200) : null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
   const orders = loadOrders();
   orders.push(record);
   saveOrders(orders);
-  sendJson(res, 201, record);
+  sendJson(res, 201, record, req);
 }
 
-async function handleGetOrder(_req, res, id) {
+async function handleGetOrder(req, res, id, url) {
   const { orders, rec } = findOrderOr404(id);
+  assertOrderAccess(req, rec, url);
   const supplier = supplierOrNull();
   if (!supplier) throw notConfiguredError();
   const st = await supplier.status(rec.supplierOrderId);
@@ -385,35 +477,54 @@ async function handleGetOrder(_req, res, id) {
   if (st.charge !== undefined) rec.chargeUsd = Number.parseFloat(st.charge);
   rec.updatedAt = new Date().toISOString();
   saveOrders(orders);
-  sendJson(res, 200, rec);
+  sendJson(res, 200, rec, req);
 }
 
-async function handleCancelOrder(_req, res, id) {
+async function handleCancelOrder(req, res, id, url) {
+  rateLimit(req, 'order-actions', 30, 3600 * 1000);
   const { orders, rec } = findOrderOr404(id);
+  assertOrderAccess(req, rec, url);
   const supplier = supplierOrNull();
   if (!supplier) throw notConfiguredError();
   await supplier.cancel(rec.supplierOrderId);
   rec.status = 'Canceled';
   rec.remains = 0;
+  // Refund the wallet debit once, only after supplier confirms cancel.
+  if (rec.customerId && rec.priceKobo && !rec.refundedKobo) {
+    walletStore.credit({ customerId: rec.customerId, amountKobo: rec.priceKobo,
+      reference: 'order-cancel-refund:' + rec.id, channel: 'wallet', event: 'order.refund_cancel' });
+    rec.refundedKobo = rec.priceKobo;
+  }
   rec.updatedAt = new Date().toISOString();
   saveOrders(orders);
-  sendJson(res, 200, rec);
+  sendJson(res, 200, rec, req);
 }
 
-async function handleRefillOrder(_req, res, id) {
+async function handleRefillOrder(req, res, id, url) {
+  rateLimit(req, 'order-actions', 30, 3600 * 1000);
   const { orders, rec } = findOrderOr404(id);
+  assertOrderAccess(req, rec, url);
   const supplier = supplierOrNull();
   if (!supplier) throw notConfiguredError();
   const result = await supplier.refill(rec.supplierOrderId);
   if (result.refill !== undefined) rec.refillOrderId = Number(result.refill);
   rec.updatedAt = new Date().toISOString();
   saveOrders(orders);
-  sendJson(res, 200, rec);
+  sendJson(res, 200, rec, req);
 }
 
 // ---------- wallet / Paystack handlers ----------
 
+function assertWalletEmail(customerId, email) {
+  const w = walletStore.getWallet(customerId);
+  if (w && w.email && email && w.email.toLowerCase() !== email.toLowerCase()) {
+    throw Object.assign(new Error('Email does not match this wallet.'), { status: 403 });
+  }
+  return w;
+}
+
 async function handleFundCard(req, res) {
+  rateLimit(req, 'fund', 30, 3600 * 1000);
   const paystack = paystackOrNull();
   if (!paystack) throw paystackNotConfiguredError();
   const body = await readJsonBody(req);
@@ -423,6 +534,7 @@ async function handleFundCard(req, res) {
   if (!Number.isFinite(amountNgn) || amountNgn < config.minFundNgn || amountNgn > config.maxFundNgn) {
     throw badRequest(`amountNgn must be between ${config.minFundNgn} and ${config.maxFundNgn}.`);
   }
+  assertWalletEmail(customerId, email);
   const amountKobo = Math.round(amountNgn * 100);
   const reference = 'ZRV-FUND-' + crypto.randomBytes(8).toString('hex').toUpperCase();
   walletStore.setPaystackCustomer(customerId, email, null);
@@ -440,21 +552,22 @@ async function handleFundCard(req, res) {
     accessCode: init.access_code,
     amountNgn: amountKobo / 100,
     customerId,
-  });
+  }, req);
 }
 
 async function handleFundVirtualAccount(req, res) {
+  rateLimit(req, 'fund', 30, 3600 * 1000);
   const paystack = paystackOrNull();
   if (!paystack) throw paystackNotConfiguredError();
   const body = await readJsonBody(req);
   const customerId = validateCustomerId(body.customerId);
   const email = validateEmail(body.email);
 
-  const existing = walletStore.getWallet(customerId);
+  const existing = assertWalletEmail(customerId, email);
   if (existing && existing.virtualAccount && existing.virtualAccount.accountNumber) {
     return sendJson(res, 200, {
       customerId, email, virtualAccount: existing.virtualAccount, existing: true,
-    });
+    }, req);
   }
 
   let customerCode = existing && existing.paystackCustomerCode;
@@ -485,12 +598,20 @@ async function handleFundVirtualAccount(req, res) {
     note: wallet.virtualAccount && wallet.virtualAccount.accountNumber
       ? 'Transfer to this account number; wallet credits automatically.'
       : 'Virtual account is being created; it will appear here once Paystack confirms.',
-  });
+  }, req);
 }
 
-async function handleGetWallet(_req, res, customerId) {
+async function handleGetWallet(req, res, customerId, url) {
+  rateLimit(req, 'wallet-read', 120, 3600 * 1000);
   const id = validateCustomerId(customerId);
-  sendJson(res, 200, publicWallet(walletStore.getWallet(id), id));
+  const wallet = walletStore.getWallet(id);
+  if (wallet && !isAdminRequest(req)) {
+    const email = (url && url.searchParams.get('email')) || '';
+    if (!wallet.email || email.toLowerCase() !== wallet.email.toLowerCase()) {
+      throw Object.assign(new Error('Wallet not found.'), { status: 404 });
+    }
+  }
+  sendJson(res, 200, publicWallet(wallet, id), req);
 }
 
 async function handlePaystackWebhook(req, res) {
@@ -517,26 +638,33 @@ async function handlePaystackWebhook(req, res) {
     if (customerId) {
       walletStore.setVirtualAccount(customerId, customer.email, data, customer.customer_code);
     }
-    return sendJson(res, 200, { received: true, event });
+    return sendJson(res, 200, { received: true, event }, req);
   }
 
   if (event === 'charge.success') {
     const reference = data.reference;
-    if (!reference) return sendJson(res, 200, { received: true, ignored: 'no reference' });
+    if (!reference) return sendJson(res, 200, { received: true, ignored: 'no reference' }, req);
 
     // Double-check with Paystack before crediting (signature + verify).
     // If verify is unreachable, 500 so Paystack retries the webhook.
     const paystack = paystackOrNull();
     const verified = await paystack.verifyTransaction(reference);
-    if (!verified || verified.status !== 'success') {
-      return sendJson(res, 200, { received: true, ignored: 'not successful' });
+    if (!verified || verified.status !== 'success' ||
+        verified.reference !== reference ||
+        (verified.currency && verified.currency !== 'NGN')) {
+      return sendJson(res, 200, { received: true, ignored: 'not successful' }, req);
     }
-    const amountKobo = Number(verified.amount ?? data.amount);
+    const amountKobo = Number(verified.amount);
+    if (!Number.isInteger(amountKobo) || amountKobo <= 0 || amountKobo > config.maxFundNgn * 100 * 10) {
+      return sendJson(res, 200, { received: true, ignored: 'bad amount' }, req);
+    }
     const customer = verified.customer || data.customer || {};
     const metadata = verified.metadata || data.metadata || {};
     const auth = verified.authorization || data.authorization || {};
+    let metaCustomerId = null;
+    try { metaCustomerId = metadata.customerId ? validateCustomerId(metadata.customerId) : null; } catch { metaCustomerId = null; }
     const result = walletStore.credit({
-      customerId: metadata.customerId || null,
+      customerId: metaCustomerId,
       email: customer.email || null,
       paystackCustomerCode: customer.customer_code || null,
       accountNumber: auth.receiver_account_number || null,
@@ -558,44 +686,48 @@ async function handlePaystackWebhook(req, res) {
     }
     return sendJson(res, 200, {
       received: true, credited: result.credited, duplicate: Boolean(result.duplicate),
-    });
+    }, req);
   }
 
   // Any other event: acknowledge so Paystack stops retrying.
-  return sendJson(res, 200, { received: true, ignored: event || 'unknown' });
+  return sendJson(res, 200, { received: true, ignored: event || 'unknown' }, req);
 }
 
 // ---------- crypto (USDT BEP-20) handlers ----------
 
 async function handleFundCrypto(req, res) {
+  rateLimit(req, 'fund', 30, 3600 * 1000);
   const body = await readJsonBody(req);
   const customerId = validateCustomerId(body.customerId);
   const email = body.email ? validateEmail(body.email) : null;
+  if (email) assertWalletEmail(customerId, email);
   const invoice = cryptoPayments.createInvoice({
     customerId, email, amountUsd: body.amountUsd, amountNgn: body.amountNgn,
     network: body.network || body.chain,
   });
-  sendJson(res, 201, invoice);
+  sendJson(res, 201, invoice, req);
 }
 
-async function handleGetCryptoInvoice(_req, res, id) {
+async function handleGetCryptoInvoice(req, res, id) {
   const invoice = cryptoPayments.getInvoice(id);
   if (!invoice) throw Object.assign(new Error(`Crypto invoice ${id} not found.`), { status: 404 });
-  sendJson(res, 200, invoice);
+  sendJson(res, 200, invoice, req);
 }
 
 // ---------- support handlers ----------
 
 async function handleCreateTicket(req, res) {
+  rateLimit(req, 'support', 10, 3600 * 1000);
   const body = await readJsonBody(req);
   const ticket = await supportTickets.createTicket(body);
-  sendJson(res, 201, ticket);
+  sendJson(res, 201, ticket, req);
 }
 
-async function handleGetTicket(_req, res, id, url) {
+async function handleGetTicket(req, res, id, url) {
+  rateLimit(req, 'ticket-read', 60, 3600 * 1000);
   const ticket = supportTickets.getTicketForCustomer(id, url.searchParams.get('email'));
   if (!ticket) throw Object.assign(new Error('Ticket not found for that id + email.'), { status: 404 });
-  sendJson(res, 200, ticket);
+  sendJson(res, 200, ticket, req);
 }
 
 // Fail closed: no ADMIN_TOKEN configured -> 503, wrong token -> 401.
@@ -609,6 +741,7 @@ function requireAdmin(req) {
   const auth = req.headers.authorization || '';
   const provided = auth.startsWith('Bearer ') ? auth.slice(7) : req.headers['x-admin-token'];
   if (!isAdminToken(provided, config.adminToken)) {
+    rateLimit(req, 'admin-auth-fail', 20, 3600 * 1000);
     throw Object.assign(new Error('Invalid admin token.'), { status: 401 });
   }
 }
@@ -620,20 +753,20 @@ async function handleAdminListTickets(req, res, url) {
     category: url.searchParams.get('category') || undefined,
     limit: url.searchParams.get('limit') || undefined,
     offset: url.searchParams.get('offset') || undefined,
-  }));
+  }), req);
 }
 
 async function handleAdminGetTicket(req, res, id) {
   requireAdmin(req);
   const ticket = supportTickets.adminGet(id);
   if (!ticket) throw Object.assign(new Error(`Ticket ${id} not found.`), { status: 404 });
-  sendJson(res, 200, ticket);
+  sendJson(res, 200, ticket, req);
 }
 
 async function handleAdminUpdateTicket(req, res, id) {
   requireAdmin(req);
   const body = await readJsonBody(req);
-  sendJson(res, 200, await supportTickets.adminUpdate(id, body));
+  sendJson(res, 200, await supportTickets.adminUpdate(id, body), req);
 }
 
 // ---------- router ----------
@@ -641,8 +774,13 @@ async function handleAdminUpdateTicket(req, res, id) {
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, corsHeaders());
+      res.writeHead(204, corsHeaders(req));
       return res.end();
+    }
+    rateLimit(req, 'global', 600, 3600 * 1000);
+    if (['POST', 'PATCH'].includes(req.method) &&
+        !String(req.headers['content-type'] || '').includes('application/json')) {
+      throw Object.assign(new Error('Content-Type must be application/json.'), { status: 415 });
     }
     const url = new URL(req.url, 'http://127.0.0.1');
     const p = url.pathname;
@@ -661,7 +799,7 @@ const server = http.createServer(async (req, res) => {
           'POST /api/support/tickets', 'GET /api/support/tickets/:id?email=',
           'GET /api/admin/support/tickets', 'PATCH /api/admin/support/tickets/:id',
         ],
-      });
+      }, req);
     }
     // NOTE: handlers must be awaited (not just returned) so a rejection
     // thrown inside one is caught by the try/catch below. `return
@@ -697,28 +835,32 @@ const server = http.createServer(async (req, res) => {
     }
     const walletMatch = p.match(/^\/api\/wallet\/([^/]+)$/);
     if (walletMatch && req.method === 'GET') {
-      await handleGetWallet(req, res, decodeURIComponent(walletMatch[1]));
+      await handleGetWallet(req, res, decodeURIComponent(walletMatch[1]), url);
       return;
     }
 
     const orderMatch = p.match(/^\/api\/orders\/([^/]+)(?:\/(cancel|refill))?$/);
     if (orderMatch) {
       const id = decodeURIComponent(orderMatch[1]);
-      if (req.method === 'GET' && !orderMatch[2]) { await handleGetOrder(req, res, id); return; }
-      if (req.method === 'POST' && orderMatch[2] === 'cancel') { await handleCancelOrder(req, res, id); return; }
-      if (req.method === 'POST' && orderMatch[2] === 'refill') { await handleRefillOrder(req, res, id); return; }
+      if (req.method === 'GET' && !orderMatch[2]) { await handleGetOrder(req, res, id, url); return; }
+      if (req.method === 'POST' && orderMatch[2] === 'cancel') { await handleCancelOrder(req, res, id, url); return; }
+      if (req.method === 'POST' && orderMatch[2] === 'refill') { await handleRefillOrder(req, res, id, url); return; }
     }
 
-    return sendError(res, 404, `No such endpoint: ${req.method} ${p}`);
+    return sendError(res, 404, 'No such endpoint.', req);
   } catch (err) {
     const status = err && Number.isInteger(err.status) ? err.status : 500;
     const message = err && err.message ? err.message : 'Internal server error';
     // Never log or return the API key; error messages here never contain it.
-    console.error(`[backend] ${req.method} ${req.url} -> ${status} ${message}`);
-    sendError(res, status, message);
+    console.error(`[backend] ${req.method} ${String(req.url).split('?')[0]} -> ${status} ${message}`);
+    if (err && err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
+    sendError(res, status, status >= 500 && !err.status ? 'Internal server error' : message, req);
   }
 });
 
+server.headersTimeout = 10000;
+server.requestTimeout = 30000;
+server.timeout = 30000;
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`[backend] listening on http://127.0.0.1:${config.port}`);
   console.log(`[backend] supplier: ${config.supplierName} (${config.supplierApiUrl}, format=${config.supplierApiFormat})`);

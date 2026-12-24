@@ -223,6 +223,11 @@ class CryptoPayments {
 
     const state = this.store.load();
     this._expireOld(state);
+    const pendingMine = Object.values(state.invoices)
+      .filter((i) => i.customerId === customerId && i.status === 'pending').length;
+    if (pendingMine >= 10) {
+      throw Object.assign(new Error('Too many pending crypto invoices. Pay or let one expire first.'), { status: 429 });
+    }
     // Unique exact amount per chain; suffix reserved 24h past expiry so a
     // late payment can never match a newer invoice.
     const reserved = new Set(
@@ -289,7 +294,7 @@ class CryptoPayments {
   publicInvoice(inv) {
     const chain = this.chains[inv.chain || 'bep20'];
     return {
-      id: inv.id, customerId: inv.customerId, status: inv.status,
+      id: inv.id, status: inv.status,
       chain: inv.chain || 'bep20', network: inv.network, token: inv.token,
       contract: inv.contract, payToAddress: inv.payToAddress,
       amountUsdt: inv.amountUsdt, baseUsd: inv.baseUsd,
@@ -431,6 +436,10 @@ class CryptoPayments {
   // ---------- shared match + credit ----------
 
   async _matchTransfer(chain, state, t) {
+    // A tx can fund exactly one invoice, ever (replay guard).
+    const used = Object.values(state.invoices).some((i) =>
+      i.txHash === t.txHash && (i.txLogIndex || 0) === (t.logIndex || 0));
+    if (used) return false;
     const inv = Object.values(state.invoices).find((i) =>
       (i.chain || 'bep20') === chain.key && i.status !== 'paid' && !i.txHash &&
       (i.amountRaw || i.amountWei) === t.valueRaw &&

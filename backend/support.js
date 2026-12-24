@@ -208,7 +208,7 @@ class SupportTickets {
 
   _newId(state) {
     for (let i = 0; i < 20; i++) {
-      const id = 'ZRV-SUP-' + nodeCrypto.randomBytes(4).toString('hex').toUpperCase();
+      const id = 'ZRV-SUP-' + nodeCrypto.randomBytes(8).toString('hex').toUpperCase();
       if (!state.tickets[id]) return id;
     }
     throw new Error('Could not allocate ticket id');

@@ -1,0 +1,38 @@
+name = "zorva-api"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Crypto watcher: poll every minute (free tier cron).
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zorva-db"
+# Fill after: wrangler d1 create zorva-db
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Plain (non-secret) vars. Secrets go via `wrangler secret put`:
+#   SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, ADMIN_TOKEN,
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GRIZZLY_API_KEY
+[vars]
+SUPPLIER_API_URL = "https://my.smmgen.com/api/v2"
+SUPPLIER_API_FORMAT = "form"
+MARKUP_MULTIPLIER = "2.0"
+USD_NGN_RATE = "1500"
+PRICE_ROUND_NGN = "10"
+CORS_ORIGIN = "https://zorvahub.org,https://www.zorvahub.org"
+PAYSTACK_CALLBACK_URL = "https://zorvahub.org/wallet"
+MIN_FUND_NGN = "100"
+MAX_FUND_NGN = "1000000"
+# Public receive addresses only — never a private key/seed.
+ZORVA_USDT_BEP20_ADDRESS = "0x0eaaa798b612c8eb3adfd9a0c3b7702fb94e3e01"
+ZORVA_USDT_POLYGON_ADDRESS = "0x0eaaa798b612c8eb3adfd9a0c3b7702fb94e3e01"
+ZORVA_USDT_SOLANA_ADDRESS = "FAAXsFNC2Y6xg7vYEtSPUoEoWBkFSW66iSmZcXXW3adc"
+CRYPTO_CONFIRMATIONS = "15"
+CRYPTO_CONFIRMATIONS_POLYGON = "64"
+CRYPTO_CONFIRMATIONS_SOLANA = "32"
+CRYPTO_INVOICE_EXPIRY_MINUTES = "30"

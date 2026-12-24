@@ -407,7 +407,7 @@ async function main() {
         await sleep(250);
       }
       eq(status, 'paid', `invoice paid via poller (last=${JSON.stringify(last)} out=${out})`);
-      const w = await req('GET', '/api/wallet/web1');
+      const w = await req('GET', '/api/wallet/web1?email=web1@x.com');
       eq(w.data.balanceNgn, 15000, 'wallet ₦15,000');
     });
   } finally {

@@ -28,10 +28,11 @@ const BASE = `http://127.0.0.1:${API_PORT}`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function req(base, method, p, body) {
+const ADMIN = 'test-admin-token-123456';
+async function req(base, method, p, body, headers) {
   const res = await fetch(base + p, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(headers || {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   let data = null;
@@ -97,6 +98,14 @@ async function main() {
     fs.rmSync(path.join(BACKEND_DIR, dir), { recursive: true, force: true });
   }
 
+  // Seed a funded wallet: orders now debit the wallet (no free orders).
+  fs.mkdirSync(path.join(BACKEND_DIR, 'data-test'), { recursive: true });
+  fs.writeFileSync(path.join(BACKEND_DIR, 'data-test', 'wallets.json'), JSON.stringify({
+    wallets: { testuser: { customerId: 'testuser', email: 'test@example.com',
+      balanceKobo: 10000000, paystackCustomerCode: null, virtualAccount: null,
+      transactions: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } },
+    processedReferences: {}, unclaimedCredits: [],
+  }, null, 2));
   console.log('Starting mock supplier + backends...');
   await start('mock', 'mock-supplier.js', { MOCK_PORT: String(MOCK_PORT), MOCK_API_KEY: 'test-key' }, MOCK_PORT);
   const mockBase = `http://127.0.0.1:${MOCK_PORT}`;
@@ -106,6 +115,7 @@ async function main() {
     SUPPLIER_API_KEY: 'test-key',
     SUPPLIER_NAME: 'mock',
     DATA_DIR: path.join(BACKEND_DIR, 'data-test'),
+    ADMIN_TOKEN: ADMIN,
   }, API_PORT);
   await start('backend-down', 'server.js', {
     PORT: String(DOWN_PORT),
@@ -141,7 +151,7 @@ async function main() {
   });
 
   await check('balance returns mock $25.00 before any order', async () => {
-    const r = await req(BASE, 'GET', '/api/balance');
+    const r = await req(BASE, 'GET', '/api/balance', null, { Authorization: 'Bearer ' + ADMIN });
     eq(r.status, 200, 'status');
     eq(r.data.balance, '25.000', 'balance');
     eq(r.data.currency, 'USD', 'currency');
@@ -163,10 +173,10 @@ async function main() {
 
   await check('place valid order (IG followers, 1000)', async () => {
     const r = await req(BASE, 'POST', '/api/orders', {
-      service: 101, link: 'https://instagram.com/testuser', quantity: 1000,
+      customerId: 'testuser', service: 101, link: 'https://instagram.com/testuser', quantity: 1000,
     });
     eq(r.status, 201, 'status');
-    ok(/^SMM-[A-Z0-9]{6}$/.test(r.data.id), `order id format: ${r.data.id}`);
+    ok(/^ZRV-[A-F0-9]{12}$/.test(r.data.id), `order id format: ${r.data.id}`);
     ok(Number.isInteger(r.data.supplierOrderId), 'supplierOrderId present');
     eq(r.data.chargeUsd, 0.438, 'chargeUsd');
     eq(r.data.chargeNgn, 1320, 'chargeNgn');
@@ -176,7 +186,7 @@ async function main() {
 
   await check('place valid order (Telegram members, 500)', async () => {
     const r = await req(BASE, 'POST', '/api/orders', {
-      service: 111, link: 'https://t.me/testchannel', quantity: 500,
+      customerId: 'testuser', service: 111, link: 'https://t.me/testchannel', quantity: 500,
     });
     eq(r.status, 201, 'status');
     eq(r.data.chargeUsd, 0.27, 'chargeUsd (0.54 x 500/1000)');
@@ -185,7 +195,7 @@ async function main() {
 
   await check('reject unknown service id', async () => {
     const r = await req(BASE, 'POST', '/api/orders', {
-      service: 99999, link: 'https://instagram.com/x', quantity: 1000,
+      customerId: 'testuser', service: 99999, link: 'https://instagram.com/x', quantity: 1000,
     });
     eq(r.status, 400, 'status');
     ok(/Unknown service/.test(r.data.error || ''), `error message: ${r.data.error}`);
@@ -193,7 +203,7 @@ async function main() {
 
   await check('reject quantity below min', async () => {
     const r = await req(BASE, 'POST', '/api/orders', {
-      service: 101, link: 'https://instagram.com/x', quantity: 50,
+      customerId: 'testuser', service: 101, link: 'https://instagram.com/x', quantity: 50,
     });
     eq(r.status, 400, 'status');
     ok(/between 100 and 50000/.test(r.data.error || ''), `error: ${r.data.error}`);
@@ -201,19 +211,19 @@ async function main() {
 
   await check('reject quantity above max', async () => {
     const r = await req(BASE, 'POST', '/api/orders', {
-      service: 101, link: 'https://instagram.com/x', quantity: 999999,
+      customerId: 'testuser', service: 101, link: 'https://instagram.com/x', quantity: 999999,
     });
     eq(r.status, 400, 'status');
   });
 
   await check('reject missing link', async () => {
-    const r = await req(BASE, 'POST', '/api/orders', { service: 101, quantity: 1000 });
+    const r = await req(BASE, 'POST', '/api/orders', { customerId: 'testuser', service: 101, quantity: 1000 });
     eq(r.status, 400, 'status');
   });
 
   await check('reject malformed link', async () => {
     const r = await req(BASE, 'POST', '/api/orders', {
-      service: 101, link: 'not a link', quantity: 1000,
+      customerId: 'testuser', service: 101, link: 'not a link', quantity: 1000,
     });
     eq(r.status, 400, 'status');
   });
@@ -229,7 +239,7 @@ async function main() {
   await sleep(waitMs);
 
   await check('live status progresses to Completed', async () => {
-    const r = await req(BASE, 'GET', `/api/orders/${orderA.id}`);
+    const r = await req(BASE, 'GET', `/api/orders/${orderA.id}?customerId=testuser`);
     eq(r.status, 200, 'status');
     eq(r.data.status, 'Completed', 'status field');
     eq(r.data.remains, 0, 'remains');
@@ -237,32 +247,32 @@ async function main() {
   });
 
   await check('refill works on completed refillable order (Telegram)', async () => {
-    const r = await req(BASE, 'POST', `/api/orders/${orderB.id}/refill`);
+    const r = await req(BASE, 'POST', `/api/orders/${orderB.id}/refill?customerId=testuser`);
     eq(r.status, 200, 'status');
     ok(Number.isInteger(r.data.refillOrderId), `refillOrderId: ${r.data.refillOrderId}`);
   });
 
   await check('refill rejected on non-refillable service (IG followers)', async () => {
-    const r = await req(BASE, 'POST', `/api/orders/${orderA.id}/refill`);
+    const r = await req(BASE, 'POST', `/api/orders/${orderA.id}/refill?customerId=testuser`);
     eq(r.status, 502, 'status');
     ok(/Refill not available/.test(r.data.error || ''), `error: ${r.data.error}`);
   });
 
   await check('cancel works on a fresh cancellable order', async () => {
     const placed = await req(BASE, 'POST', '/api/orders', {
-      service: 102, link: 'https://instagram.com/p/xyz', quantity: 1000,
+      customerId: 'testuser', service: 102, link: 'https://instagram.com/p/xyz', quantity: 1000,
     });
     eq(placed.status, 201, 'place status');
     orderC = placed.data;
-    const r = await req(BASE, 'POST', `/api/orders/${orderC.id}/cancel`);
+    const r = await req(BASE, 'POST', `/api/orders/${orderC.id}/cancel?customerId=testuser`);
     eq(r.status, 200, 'cancel status');
     eq(r.data.status, 'Canceled', 'status field');
-    const again = await req(BASE, 'GET', `/api/orders/${orderC.id}`);
+    const again = await req(BASE, 'GET', `/api/orders/${orderC.id}?customerId=testuser`);
     eq(again.data.status, 'Canceled', 'status persists as Canceled');
   });
 
   await check('cancel rejected on completed order', async () => {
-    const r = await req(BASE, 'POST', `/api/orders/${orderA.id}/cancel`);
+    const r = await req(BASE, 'POST', `/api/orders/${orderA.id}/cancel?customerId=testuser`);
     eq(r.status, 502, 'status');
     ok(/Cancel not available/.test(r.data.error || ''), `error: ${r.data.error}`);
   });
@@ -279,7 +289,7 @@ async function main() {
 
   await check('balance reflects orders minus cancel refund', async () => {
     // 25.00 - 0.438 (A) - 0.27 (B) - 0.098 (C) + 0.098 (C refunded) = 24.292
-    const r = await req(BASE, 'GET', '/api/balance');
+    const r = await req(BASE, 'GET', '/api/balance', null, { Authorization: 'Bearer ' + ADMIN });
     eq(r.status, 200, 'status');
     approx(Number.parseFloat(r.data.balance), 24.292, 0.001, 'balance');
   });
@@ -290,7 +300,7 @@ async function main() {
     eq(r.status, 502, 'status');
     ok(/Could not reach supplier/.test(r.data.error || ''), `error: ${r.data.error}`);
     const o = await req(down, 'POST', '/api/orders', {
-      service: 101, link: 'https://instagram.com/x', quantity: 1000,
+      customerId: 'testuser', service: 101, link: 'https://instagram.com/x', quantity: 1000,
     });
     eq(o.status, 502, 'order status');
   });

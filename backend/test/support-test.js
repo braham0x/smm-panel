@@ -115,7 +115,7 @@ async function main() {
       category: 'deposit_not_reflecting',
       message: 'I sent USDT an hour ago and balance has not changed',
     });
-    ok(/^ZRV-SUP-[0-9A-F]{8}$/.test(unitTicket.id), 'ticket id format');
+    ok(/^ZRV-SUP-[0-9A-F]{16}$/.test(unitTicket.id), 'ticket id format');
     eq(unitTicket.priority, 'high', 'deposit = high priority');
     eq(unitTicket.status, 'open', 'open');
     eq(unitTicket.email, 'test@example.com', 'email normalised');
