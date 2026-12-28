@@ -18,6 +18,7 @@ function fakeD1() {
   sqlite.exec(readFileSync(new URL('../migrations/0003_manual_requests.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0004_virtual_numbers.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0005_supplier_balances.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0006_zpay_merchants.sql', import.meta.url), 'utf8'));
   const wrap = (sql, binds = []) => ({
     bind(...b) { return wrap(sql, b); },
     async first() { return sqlite.prepare(sql).get(...binds) ?? null; },
@@ -38,6 +39,7 @@ function fakeD1() {
 
 // --- mocks ---
 const PAYSTACK_SECRET = 'sk_test_mocksecret';
+const KORA_SECRET = 'sk_test_koramock';
 let supplierBalanceCalls = 0;
 const evmLogs = [];
 let bscBlock = 1000;
@@ -45,6 +47,11 @@ async function mockFetch(url, init = {}) {
   const u = String(url);
   const reply = (obj, status = 200) => new Response(JSON.stringify(obj),
     { status, headers: { 'Content-Type': 'application/json' } });
+  if (u.includes('merchant.example')) {
+    globalThis.__zpayWebhooks = globalThis.__zpayWebhooks || [];
+    globalThis.__zpayWebhooks.push({ headers: init.headers, body: JSON.parse(init.body) });
+    return reply({ ok: true });
+  }
   if (u.includes('api.telegram.org')) {
     globalThis.__telegramAlerts = globalThis.__telegramAlerts || [];
     globalThis.__telegramAlerts.push(JSON.parse(init.body));
@@ -96,6 +103,27 @@ async function mockFetch(url, init = {}) {
     if (action === 'cancel') return reply({ cancel: 1 });
     if (action === 'refill') return reply({ refill: 777 });
     if (action === 'balance') { supplierBalanceCalls++; return reply({ balance: String(globalThis.__smmgenBalance ?? '0.72'), currency: 'USD' }); }
+  }
+  if (u.includes('api.korapay.com')) {
+    assert.equal(init.headers.Authorization, 'Bearer ' + KORA_SECRET);
+    if (u.endsWith('/charges/initialize')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.currency, 'NGN');
+      assert.match(body.reference, /^ZRV-KORA-/);
+      assert.ok(body.notification_url.endsWith('/api/payments/kora/webhook'));
+      assert.ok(body.redirect_url.includes('kora_ref=' + body.reference));
+      globalThis.__koraInit = body;
+      return reply({ status: true, message: 'Charge created successfully',
+        data: { reference: body.reference, amount: body.amount, currency: 'NGN',
+          checkout_url: 'https://checkout.korapay.com/test/pay', customer: body.customer } });
+    }
+    if (u.includes('/charges/')) {
+      const ref = decodeURIComponent(u.split('/').pop());
+      return reply({ status: true, data: { status: globalThis.__koraStatus || 'success',
+        reference: ref, amount: 2500, currency: 'NGN', payment_method: 'card',
+        customer: { email: 'a@test.com', name: 'a' },
+        metadata: { customerId: globalThis.__cid, purpose: 'wallet-fund' } } });
+    }
   }
   if (u.includes('api.paystack.co')) {
     if (u.endsWith('/transaction/initialize')) {
@@ -160,6 +188,7 @@ async function makeGoogleIdToken() {
   return `${head}.${body}.${b64url(sig)}`;
 }
 const env = { DB: fakeD1(), SUPPLIER_API_KEY: 'mock', PAYSTACK_SECRET_KEY: PAYSTACK_SECRET,
+  KORA_SECRET_KEY: KORA_SECRET,
   ADMIN_TOKEN: 'admin-token-1234567890',
   GOOGLE_CLIENT_ID: 'google-client-id', GOOGLE_CLIENT_SECRET: 'google-secret',
   ZORVA_USDT_BEP20_ADDRESS: '0x0eaaa798b612c8eb3adfd9a0c3b7702fb94e3e01',
@@ -180,6 +209,7 @@ await test('health + CORS allowlist', async () => {
   assert.equal(r.status, 200); assert.equal(r.data.db.configured, true);
   assert.equal(r.headers.get('access-control-allow-origin'), 'https://zorvahub.org');
   assert.deepEqual(r.data.crypto.networks.map((n) => n.network), ['bep20', 'polygon', 'solana']);
+  assert.equal(r.data.kora.configured, true);
 });
 await test('register + login + wrong password + duplicate', async () => {
   const r = await call('POST', '/api/auth/register', { body: { email: 'A@Test.com', password: 'password123' } });
@@ -554,6 +584,112 @@ await test('supplier balance alerts: low crossing, dedupe, recovery, admin endpo
   assert.ok(r3.data.alerts.includes('smmgen:recovered'));
   assert.ok(globalThis.__telegramAlerts.some(a => /recovered/.test(a.text)));
   delete globalThis.__smmgenBalance; delete globalThis.__grizzlyBalance; delete globalThis.__fivesimBalance;
+});
+
+await test('supplier balance alerts disabled: no Telegram, health flag off', async () => {
+  const envD = { ...env, DB: fakeD1(), GRIZZLY_API_KEY: 'grizzly-test-key',
+    BALANCE_ALERTS_ENABLED: 'false' };
+  const appD = createHandler(envD, { fetchImpl: mockFetch });
+  const cD = async (path, headers = {}) => {
+    const res = await appD.fetch(new Request('https://api.zorvahub.org' + path,
+      { headers: { Origin: 'https://zorvahub.org', ...headers } }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const health = await cD('/api/health');
+  assert.equal(health.data.supplierBalances.alertsEnabled, false);
+  globalThis.__smmgenBalance = '0.10'; globalThis.__grizzlyBalance = '0.10';
+  globalThis.__telegramAlerts = [];
+  const r = await cD('/api/admin/supplier-balances', { 'x-admin-token': 'admin-token-1234567890' });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.alerts.length, 0);
+  assert.equal(r.data.summary, false);
+  assert.equal(globalThis.__telegramAlerts.length, 0);
+  delete globalThis.__smmgenBalance; delete globalThis.__grizzlyBalance;
+});
+
+await test('zpay merchant: register, approve, invoice idempotent, paid webhook signed, balance', async () => {
+  const reg = await call('POST', '/api/zpay/merchants/register', { body: {
+    businessName: 'Test Shop', email: 'shop@test.com',
+    webhookUrl: 'https://merchant.example/zpay-webhook' } });
+  assert.equal(reg.status, 201); assert.equal(reg.data.status, 'pending');
+  // pending merchant has no key yet
+  assert.equal((await call('POST', '/api/zpay/invoices', { body: { amountUsd: 5, reference: 'o1' } })).status, 401);
+  const admin = { headers: { 'x-admin-token': 'admin-token-1234567890' } };
+  const appr = await call('POST', `/api/admin/zpay/merchants/${reg.data.id}/approve`, { body: {}, ...admin });
+  assert.equal(appr.status, 200); assert.match(appr.data.apiKey, /^zp_live_/);
+  const mtoken = appr.data.apiKey;
+  const inv = await call('POST', '/api/zpay/invoices', { token: mtoken,
+    body: { amountUsd: 20, network: 'bep20', reference: 'order-1', metadata: { cart: 1 } } });
+  assert.equal(inv.status, 201);
+  assert.equal(inv.data.feeUsdt, '0.200'); // 1%
+  const again = await call('POST', '/api/zpay/invoices', { token: mtoken,
+    body: { amountUsd: 20, network: 'bep20', reference: 'order-1' } });
+  assert.equal(again.data.id, inv.data.id);
+  // simulate payment via cron poll (same watcher as Zorva credits)
+  const milli = Math.round(parseFloat(inv.data.amountUsdt) * 1000);
+  const raw = BigInt(milli) * (10n ** 15n);
+  evmLogs.push({ transactionHash: '0xzpay1', logIndex: '0x0',
+    blockNumber: '0x' + (bscBlock - 1).toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '22'.repeat(20)],
+    data: '0x' + raw.toString(16) });
+  globalThis.__zpayWebhooks = [];
+  bscBlock += 20;
+  await app.scheduled();
+  const got = await call('GET', '/api/zpay/invoices/' + inv.data.id, { token: mtoken });
+  assert.equal(got.data.status, 'paid');
+  assert.equal(globalThis.__zpayWebhooks.length, 1);
+  const wh = globalThis.__zpayWebhooks[0];
+  assert.equal(wh.body.event, 'invoice.paid');
+  const expect = 'sha256=' + createHmac('sha256', appr.data.webhookSecret)
+    .update(JSON.stringify(wh.body)).digest('hex');
+  assert.equal(wh.headers['X-ZPay-Signature'], expect);
+  const bal = await call('GET', '/api/zpay/balance', { token: mtoken });
+  assert.equal(bal.data.paidInvoices, 1);
+  assert.equal(bal.data.feesUsdt, '0.200');
+});
+
+await test('kora initialize + webhook credits once, bad sig 401, verify idempotent', async () => {
+  const kapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
+  const kc = async (method, path, { body, token: tk } = {}) => {
+    const res = await kapp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(tk ? { Authorization: 'Bearer ' + tk } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const reg = await kc('POST', '/api/auth/register',
+    { body: { email: 'kora@test.com', password: 'password123' } });
+  assert.equal(reg.status, 201);
+  const tk = reg.data.token; globalThis.__cid = reg.data.customerId;
+  const init = await kc('POST', '/api/payments/kora/initialize',
+    { token: tk, body: { amountCredits: 2500 } });
+  assert.equal(init.status, 201);
+  assert.equal(init.data.checkout_url, 'https://checkout.korapay.com/test/pay');
+  assert.match(init.data.reference, /^ZRV-KORA-/);
+  assert.equal(globalThis.__koraInit.amount, 2500); // major units, 1 credit = NGN1
+  assert.equal((await kc('POST', '/api/payments/kora/initialize',
+    { body: { amountCredits: 2500 } })).status, 401);
+  const data = { reference: init.data.reference, amount: 2500, currency: 'NGN', status: 'success' };
+  const payload = JSON.stringify({ event: 'charge.success', data });
+  // Kora signs ONLY the data object, HMAC-SHA256, x-korapay-signature
+  const sig = createHmac('sha256', KORA_SECRET).update(JSON.stringify(data)).digest('hex');
+  const send = (sg) => kapp.fetch(new Request('https://api.zorvahub.org/api/payments/kora/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-korapay-signature': sg }, body: payload }));
+  assert.equal((await send('bad')).status, 401);
+  let r = await send(sig); assert.equal((await r.json()).credited, true);
+  r = await send(sig); assert.equal((await r.json()).duplicate, true);
+  const ver = await kc('GET', '/api/payments/kora/verify/' + init.data.reference, { token: tk });
+  assert.equal(ver.data.status, 'success'); assert.equal(ver.data.duplicate, true);
+  assert.equal((await kc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 250000);
+});
+await test('kora unconfigured fails closed (health false, init/webhook 503)', async () => {
+  const bare = createHandler({ DB: fakeD1() }, { fetchImpl: mockFetch });
+  const h = await bare.fetch(new Request('https://api.zorvahub.org/api/health'));
+  assert.equal((await h.json()).kora.configured, false);
+  const wh = await bare.fetch(new Request('https://api.zorvahub.org/api/payments/kora/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'charge.success', data: { reference: 'ZRV-KORA-X' } }) }));
+  assert.equal(wh.status, 503);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

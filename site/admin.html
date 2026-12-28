@@ -1,0 +1,69 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Zorva Admin</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;background:#0b0f14;color:#e8eef4;padding:20px}
+h1{font-size:22px}h2{font-size:16px;margin:24px 0 8px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.card{background:#141b23;border:1px solid #243140;border-radius:12px;padding:14px}.card b{font-size:22px;display:block}
+.card span{color:#93a5b5;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:7px;border-bottom:1px solid #243140;text-align:left;word-break:break-word}
+input,button{padding:11px;border-radius:9px;border:1px solid #33465c;background:#141b23;color:#fff}
+button{background:#16a34a;border:0;font-weight:700;cursor:pointer}#err{color:#f87171}</style></head><body>
+<h1>Zorva Admin</h1>
+<div id="login"><p>Enter your admin token (the ADMIN_TOKEN you set in Cloudflare). It stays in this browser tab only.</p>
+<input id="tok" type="password" placeholder="Admin token" size="40"> <button onclick="load()">Open dashboard</button>
+<p id="err"></p></div>
+<div id="dash" hidden>
+<button onclick="load()">Refresh</button> <button onclick="logout()">Log out</button> <span id="at"></span>
+<h2>Money &amp; sales</h2><div class="grid" id="money"></div>
+<h2>People &amp; activity</h2><div class="grid" id="people"></div>
+<h2>Supplier balances</h2><div id="suppliers"></div>
+<h2>Recent deposits</h2><div id="deposits"></div>
+<h2>Recent Boost orders</h2><div id="orders"></div>
+<h2>Recent virtual-number orders</h2><div id="vn"></div>
+<h2>Telegram / manual requests</h2><div id="manual"></div>
+<h2>Newest users</h2><div id="users"></div>
+</div>
+<script>
+const API='https://zorva-api.abrahamomogunloye.workers.dev';
+const cr=k=>Math.round((k||0)/100).toLocaleString()+' credits';
+const usd=m=>'$'+((m||0)/1000).toFixed(2);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function cards(el,items){document.getElementById(el).innerHTML=items.map(([v,l])=>`<div class="card"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join('')}
+function table(el,cols,rows){document.getElementById(el).innerHTML=rows.length?
+ `<table><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table>`:'<p>None yet.</p>'}
+function logout(){sessionStorage.removeItem('zorvaAdmin');location.reload()}
+async function load(){
+ const tok=document.getElementById('tok').value.trim()||sessionStorage.getItem('zorvaAdmin')||'';
+ if(!tok)return;
+ const r=await fetch(API+'/api/admin/overview',{headers:{Authorization:'Bearer '+tok}});
+ if(!r.ok){document.getElementById('err').textContent='Wrong token or admin not set up ('+r.status+').';return}
+ sessionStorage.setItem('zorvaAdmin',tok);
+ const d=await r.json();
+ document.getElementById('login').hidden=true;document.getElementById('dash').hidden=false;
+ document.getElementById('at').textContent='Updated '+d.at;
+ cards('money',[
+  [cr(d.ledger.credits_kobo),'Total deposits ('+d.ledger.deposits+')'],
+  [cr(d.ledger.credits_today_kobo),'Deposits today'],
+  [cr(d.orders.sales_kobo-d.orders.refunded_kobo),'Boost sales (after refunds)'],
+  [cr(d.orders.sales_today_kobo),'Boost sales today'],
+  [cr(d.virtualNumbers.sales_kobo-d.virtualNumbers.refunded_kobo),'Virtual-number sales'],
+  [cr(d.wallets.balance_kobo),'Customer wallet balances held'],
+  [usd(d.crypto.paid_milli_usd),'USDT deposits paid ('+d.crypto.paid+')'],
+  [usd(d.crypto.merchant_fees_milli_usd),'ZPay merchant fees earned'],
+  ['$'+Number(d.orders.cost_usd+d.virtualNumbers.cost_usd).toFixed(2),'Supplier cost (Boost+numbers)']]);
+ cards('people',[
+  [d.users.n,'Users ('+(d.users.today||0)+' today, '+(d.users.week||0)+' this week)'],
+  [d.orders.n,'Boost orders ('+(d.orders.today||0)+' today)'],
+  [d.virtualNumbers.n,'Virtual-number orders'],
+  [d.manual.pending||0,'Manual requests waiting'],
+  [d.tickets.open||0,'Open support tickets'],
+  [d.merchants.pending||0,'ZPay merchants awaiting approval']]);
+ table('suppliers',['Supplier','Balance','Low?','Checked'],d.supplierBalances.map(s=>[s.supplier,s.balance+' '+s.currency,s.low?'LOW':'ok',s.updated_at]));
+ table('deposits',['When','User','Amount','Channel'],d.recentDeposits.map(x=>[x.created_at,x.email||'',cr(x.amount_kobo),x.channel||'']));
+ table('orders',['When','User','Service','Qty','Price','Status'],d.recentOrders.map(x=>[x.created_at,x.email||'',x.service_name||'',x.quantity,cr(x.price_kobo),x.status]));
+ table('vn',['When','Country','Service','Price','Status'],d.recentVn.map(x=>[x.created_at,x.country_name||'',x.service_name||'',cr(x.price_kobo),x.status]));
+ table('manual',['When','Type','Channel','Target','Contact','Status'],d.recentManual.map(x=>[x.created_at,x.type,x.channel,x.target,x.contact,x.status]));
+ table('users',['Joined','Email','Balance'],d.recentUsers.map(x=>[x.created_at,x.email,cr(x.balance_kobo)]));
+}
+if(sessionStorage.getItem('zorvaAdmin'))load();
+</script></body></html>

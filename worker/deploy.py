@@ -7,7 +7,7 @@ Steps: zone->account, create/find D1 zorva-db, apply migrations
 ALTER TABLE is not idempotent), upload src/index.js with D1+vars
 bindings, set cron, enable workers.dev.
 Secrets are NOT set here (values live in vaults/dashboard):
-  SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, ADMIN_TOKEN,
+  SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, KORA_SECRET_KEY, ADMIN_TOKEN,
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GRIZZLY_API_KEY, FIVESIM_API_KEY
 """
@@ -30,6 +30,9 @@ VARS = {
     "ZORVA_USDT_SOLANA_ADDRESS": "FAAXsFNC2Y6xg7vYEtSPUoEoWBkFSW66iSmZcXXW3adc",
     "CRYPTO_CONFIRMATIONS": "15", "CRYPTO_CONFIRMATIONS_POLYGON": "64",
     "CRYPTO_CONFIRMATIONS_SOLANA": "32", "CRYPTO_INVOICE_EXPIRY_MINUTES": "30",
+    # Balance alerts OFF until fully live/customers (Braham 2026-12-24).
+    # Re-enable: set "true" here and redeploy.
+    "BALANCE_ALERTS_ENABLED": "false",
     "BALANCE_ALERT_SMMGEN_USD": "2", "BALANCE_ALERT_GRIZZLY_USD": "1",
     "BALANCE_ALERT_FIVESIM": "1", "BALANCE_POLL_MINUTES": "60",
 }
@@ -135,6 +138,23 @@ def main():
                              "errors": r.get("errors")}
     if not r.get("success"):
         print(json.dumps(out, indent=2)); return 3
+    # 0006 zpay merchants: tables idempotent; ALTERs only if merchant_id missing
+    s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query",
+                {"sql": "PRAGMA table_info(crypto_invoices)"})
+    cols = []
+    try:
+        cols = [row.get("name") for row in r["result"][0]["results"]]
+    except Exception:
+        pass
+    if "merchant_id" in cols:
+        out["d1_schema_0006"] = {"skipped": "merchant_id already present"}
+    else:
+        sql6 = open(os.path.join(HERE, "migrations", "0006_zpay_merchants.sql")).read()
+        s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query", {"sql": sql6})
+        out["d1_schema_0006"] = {"status": s, "success": r.get("success"),
+                                 "errors": r.get("errors")}
+        if not r.get("success"):
+            print(json.dumps(out, indent=2)); return 3
     # upload script
     code = open(os.path.join(HERE, "src", "index.js"), "rb").read()
     metadata = {"main_module": "index.js", "compatibility_date": "2025-01-01",
@@ -157,7 +177,7 @@ def main():
     s, r = call("GET", f"/accounts/{acct}/workers/subdomain")
     sub = (r.get("result") or {}).get("subdomain")
     out["url"] = f"https://{SCRIPT}.{sub}.workers.dev" if sub else None
-    out["secrets_still_needed"] = ["SUPPLIER_API_KEY", "PAYSTACK_SECRET_KEY",
+    out["secrets_still_needed"] = ["SUPPLIER_API_KEY", "PAYSTACK_SECRET_KEY", "KORA_SECRET_KEY",
                                    "ADMIN_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                                    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GRIZZLY_API_KEY"]
     print(json.dumps(out, indent=2))

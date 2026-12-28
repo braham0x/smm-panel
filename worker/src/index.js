@@ -1,7 +1,7 @@
 // Zorva API — Cloudflare Worker (free tier) + D1.
 // Mirrors ~/workspace/smm-panel/backend (Node) routes, plus customer auth.
 // Secrets are Worker secrets / env only, never in code:
-//   SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, ADMIN_TOKEN,
+//   SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, KORA_SECRET_KEY, ADMIN_TOKEN,
 //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GRIZZLY_API_KEY, FIVESIM_API_KEY
 // Plain vars: see wrangler.toml. Storage: D1 binding `DB`.
@@ -65,6 +65,8 @@ function cfg(env) {
     paystackBase: (env.PAYSTACK_BASE_URL || 'https://api.paystack.co').replace(/\/+$/, ''),
     paystackCallback: env.PAYSTACK_CALLBACK_URL || '',
     paystackDvaBank: env.PAYSTACK_DVA_BANK || '',
+    koraSecret: String(env.KORA_SECRET_KEY || '').trim(),
+    koraBase: (env.KORA_BASE_URL || 'https://api.korapay.com/merchant/api/v1').replace(/\/+$/, ''),
     minFund: num(env.MIN_FUND_NGN, 100), maxFund: num(env.MAX_FUND_NGN, 1000000),
     adminToken: env.ADMIN_TOKEN || '',
     googleClientId: String(env.GOOGLE_CLIENT_ID || '').trim(),
@@ -79,6 +81,7 @@ function cfg(env) {
     fivesimBaseUrl: (env.FIVESIM_BASE_URL || 'https://5sim.net/v1').replace(/\/+$/, ''),
     vnMarkup: num(env.VN_MARKUP_MULTIPLIER, 2.2), vnFloorCredits: num(env.VN_FLOOR_CREDITS, 100),
     vnExpiryMin: num(env.VN_EXPIRY_MINUTES, 20),
+    balAlertsEnabled: !/^(0|false|no|off)$/i.test(String(env.BALANCE_ALERTS_ENABLED ?? 'true').trim()),
     balAlertSmmgen: num(env.BALANCE_ALERT_SMMGEN_USD, 2),
     balAlertGrizzly: num(env.BALANCE_ALERT_GRIZZLY_USD, 1),
     balAlertFivesim: num(env.BALANCE_ALERT_FIVESIM, 1),
@@ -321,13 +324,145 @@ async function verifyPaystackSignature(raw, signature, secret) {
   return timingSafeEqual(String(signature), hex(mac));
 }
 
+
+// ---------- Kora (Korapay) ----------
+// Docs (developers.korapay.com): POST /charges/initialize (Bearer secret,
+// amount in major units e.g. NGN naira, customer{name,email}, reference,
+// redirect_url, notification_url, metadata max 5 keys) -> data.checkout_url.
+// Webhook: header x-korapay-signature = HMAC-SHA256 hex of ONLY the data
+// object (JSON.stringify(req.body.data)) signed with the secret key.
+// Verify before value: GET /charges/{reference}.
+async function koraCall(ctx, method, path, body) {
+  if (!ctx.c.koraSecret) throw err(503, 'Kora not configured yet.');
+  let res;
+  try {
+    res = await ctx.fetchImpl(ctx.c.koraBase + path, { method,
+      headers: { Authorization: `Bearer ${ctx.c.koraSecret}`,
+        'Content-Type': 'application/json', 'User-Agent': 'ZorvaBackend/1.0' },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) { throw err(502, `Could not reach Kora (${method} ${path}): ${e.message}`); }
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { throw err(502, `Kora non-JSON (${method} ${path}, HTTP ${res.status})`); }
+  if (!res.ok || data.status === false) {
+    throw err(res.status >= 400 && res.status < 500 && res.status !== 401 ? 400 : 502,
+      `Kora rejected ${method} ${path}: ${data.message || res.status}`);
+  }
+  return data.data;
+}
+async function hmacSha256Hex(secret, text) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text)));
+}
+async function verifyKoraSignature(raw, payload, signature, secret) {
+  if (!signature || !secret) return false;
+  const sig = String(signature).trim().toLowerCase();
+  // Per Kora docs the signed string is JSON.stringify(data) only. Accept a
+  // raw-body HMAC too (some Kora docs describe it that way); both need the
+  // secret, so neither weakens verification.
+  const candidates = [];
+  if (payload && payload.data !== undefined) candidates.push(JSON.stringify(payload.data));
+  candidates.push(raw);
+  for (const c of candidates) {
+    if (timingSafeEqual(sig, await hmacSha256Hex(secret, c))) return true;
+  }
+  return false;
+}
+// Verify a Kora charge server-side and credit exactly once (ledger reference
+// = Kora reference, so webhook + redirect-verify can race safely).
+async function settleKoraCharge(ctx, reference, expectedCustomerId) {
+  const verified = await koraCall(ctx, 'GET', `/charges/${encodeURIComponent(reference)}`);
+  if (!verified || verified.reference !== reference) {
+    return { status: 'unknown', credited: false, duplicate: false };
+  }
+  const status = String(verified.status || '').toLowerCase();
+  if (status !== 'success') return { status: status || 'pending', credited: false, duplicate: false };
+  if (verified.currency && String(verified.currency).toUpperCase() !== 'NGN') {
+    return { status: 'ignored', credited: false, duplicate: false, reason: 'currency' };
+  }
+  // Kora amounts are major units (naira), not kobo.
+  const amountKobo = Math.round(Number(verified.amount) * 100);
+  if (!Number.isInteger(amountKobo) || amountKobo <= 0 || amountKobo > ctx.c.maxFund * 100 * 10) {
+    return { status: 'ignored', credited: false, duplicate: false, reason: 'amount' };
+  }
+  const customer = verified.customer || {};
+  const metadata = verified.metadata || {};
+  const metaId = metadata.customerId && validCustomerId(metadata.customerId) ? metadata.customerId : null;
+  if (expectedCustomerId && metaId && metaId !== expectedCustomerId) {
+    throw err(404, 'Payment not found.');
+  }
+  const result = await creditWallet(ctx, { customerId: metaId || expectedCustomerId || null,
+    email: customer.email || null, amountKobo, reference,
+    channel: verified.payment_method || verified.channel || 'kora', event: 'charge.success' });
+  if (result.credited) {
+    await ctx.notify(`💰 Zorva wallet funded via Kora: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
+      `by ${result.wallet.customer_id} (${verified.payment_method || 'kora'}). ` +
+      `New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${reference}`);
+  } else if (result.unclaimed) {
+    await ctx.notify(`⚠️ Zorva: unclaimed Kora credit ₦${(amountKobo / 100).toLocaleString('en-NG')} ref ${reference}.`);
+  }
+  return { status: 'success', credited: result.credited, duplicate: Boolean(result.duplicate),
+    unclaimed: Boolean(result.unclaimed), amountNgn: amountKobo / 100,
+    balanceNgn: result.wallet ? result.wallet.balance_kobo / 100 : null };
+}
+async function handleKoraInitialize(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 30);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  if (!ctx.c.koraSecret) throw err(503, 'Kora payments are not live yet. Use USDT for now.');
+  const amountNgn = Number(body.amountCredits ?? body.amountNgn);
+  if (!Number.isFinite(amountNgn) || amountNgn < ctx.c.minFund || amountNgn > ctx.c.maxFund) {
+    throw bad(`amountCredits must be between ${ctx.c.minFund} and ${ctx.c.maxFund}.`);
+  }
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const amount = Math.round(amountNgn); // 1 credit = ₦1
+  const reference = 'ZRV-KORA-' + randHex(8).toUpperCase();
+  const origin = new URL(req.url).origin;
+  const init = await koraCall(ctx, 'POST', '/charges/initialize', {
+    amount, currency: 'NGN', reference,
+    customer: { name: user.email.split('@')[0], email: user.email },
+    redirect_url: `${ctx.c.siteUrl}/?kora_ref=${encodeURIComponent(reference)}#dashboard/add-funds`,
+    notification_url: `${origin}/api/payments/kora/webhook`,
+    narration: 'Zorva wallet funding',
+    metadata: { customerId: user.customerId, purpose: 'wallet-fund' } });
+  const checkoutUrl = init && (init.checkout_url || init.checkoutUrl);
+  if (!checkoutUrl) throw err(502, 'Kora did not return a checkout URL.');
+  return json(ctx, req, 201, { reference, checkout_url: checkoutUrl, checkoutUrl,
+    amountNgn: amount, amountCredits: amount, currency: 'NGN', customerId: user.customerId });
+}
+async function handleKoraWebhook(ctx, req) {
+  const raw = await req.text();
+  if (!ctx.c.koraSecret) throw err(503, 'Kora not configured yet.');
+  let payload; try { payload = JSON.parse(raw); } catch { throw bad('Webhook body must be JSON.'); }
+  const signature = req.headers.get('x-korapay-signature') || req.headers.get('kora-signature');
+  if (!await verifyKoraSignature(raw, payload, signature, ctx.c.koraSecret)) {
+    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  }
+  const event = payload.event || '', data = payload.data || {};
+  if (event !== 'charge.success') return json(ctx, req, 200, { received: true, ignored: event || 'unknown' });
+  const reference = data.reference;
+  if (!reference) return json(ctx, req, 200, { received: true, ignored: 'no reference' });
+  const settled = await settleKoraCharge(ctx, reference, null);
+  return json(ctx, req, 200, { received: true, credited: settled.credited,
+    duplicate: settled.duplicate, status: settled.status });
+}
+async function handleKoraVerify(ctx, req, reference) {
+  await rateLimit(ctx, req, 'fund', 60);
+  const user = await requireUser(ctx, req);
+  if (!ctx.c.koraSecret) throw err(503, 'Kora payments are not live yet.');
+  if (!/^ZRV-KORA-[A-Za-z0-9-]{4,64}$/.test(reference)) throw err(404, 'Payment not found.');
+  const settled = await settleKoraCharge(ctx, reference, user.customerId);
+  return json(ctx, req, 200, { reference, ...settled });
+}
+
 // ---------- crypto (ZPay USDT watcher) ----------
 const normalizeNetwork = (v) => v ? (NETWORK_ALIASES[String(v).trim().toLowerCase()] || null) : 'bep20';
 const formatUsdt = (milli) => `${Math.floor(milli / 1000)}.${String(milli % 1000).padStart(3, '0')}`;
 const milliToRaw = (milli, decimals) => (BigInt(milli) * (10n ** BigInt(decimals - 3))).toString();
 const padTopic = (a) => '0x' + '0'.repeat(24) + a.slice(2).toLowerCase();
 
-async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNgn, network }) {
+async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNgn, network, merchantId, merchantReference, metadataJson, feeMilliUsd }) {
   const chainKey = normalizeNetwork(network);
   if (!chainKey) throw bad(`Unknown network "${network}". Use bep20, polygon or solana.`);
   const chain = ctx.c.chains[chainKey];
@@ -365,9 +500,11 @@ async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNg
   const id = 'ZRV-CRYPTO-' + randHex(6).toUpperCase();
   const expires = t + ctx.c.invoiceExpiryMin * 60000;
   await ctx.db.prepare(`INSERT INTO crypto_invoices(id,customer_id,email,chain,base_usd,amount_milli_usd,
-    amount_raw,credit_kobo,status,created_at_ms,expires_at_ms) VALUES(?,?,?,?,?,?,?,?,'pending',?,?)`)
+    amount_raw,credit_kobo,status,created_at_ms,expires_at_ms,merchant_id,merchant_reference,metadata_json,fee_milli_usd)
+    VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)`)
     .bind(id, customerId, email || null, chainKey, baseUsd, amountMilli,
-      milliToRaw(amountMilli, chain.decimals), creditKobo, t, expires).run();
+      milliToRaw(amountMilli, chain.decimals), creditKobo, t, expires,
+      merchantId || null, merchantReference || null, metadataJson || null, feeMilliUsd || 0).run();
   return publicInvoice(ctx, await getInvoiceRow(ctx, id));
 }
 const getInvoiceRow = (ctx, id) =>
@@ -425,6 +562,15 @@ async function matchTransfer(ctx, chain, t) {
   return true;
 }
 async function creditInvoice(ctx, chain, inv) {
+  if (inv.merchant_id) {
+    await ctx.db.prepare("UPDATE crypto_invoices SET status='paid', paid_at=? WHERE id=? AND status!='paid'")
+      .bind(nowIso(), inv.id).run();
+    const fresh = await getInvoiceRow(ctx, inv.id);
+    await queueZpayWebhook(ctx, fresh);
+    await ctx.notify(`💰 ZPay merchant payment (${chain.label}): ${formatUsdt(inv.amount_milli_usd)} USDT ` +
+      `for merchant ${inv.merchant_id}, fee ${formatUsdt(inv.fee_milli_usd || 0)} USDT. Tx ${inv.tx_hash}`);
+    return true;
+  }
   const result = await creditWallet(ctx, { customerId: inv.customer_id, email: inv.email,
     amountKobo: inv.credit_kobo,
     reference: `crypto:${chain.key}:${inv.tx_hash}:${inv.tx_log_index || 0}`,
@@ -531,6 +677,138 @@ async function pollCrypto(ctx) {
     credited += perChain[chain.key].credited || 0;
   }
   return { detected, credited, perChain };
+}
+
+// ---------- ZPay for Business (merchant USDT infrastructure) ----------
+// Merchants create invoices via API key; payments land on Zorva addresses,
+// watcher confirms, signed webhook fires. Payouts manual in MVP.
+// Fee proposal: 1% (100 bps), min $0.10, taken from settlement balance.
+async function hmacHex(secret, text) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text)));
+}
+function zpayInvoiceOut(ctx, inv) {
+  const base = publicInvoice(ctx, inv);
+  return { ...base, reference: inv.merchant_reference, merchantId: inv.merchant_id,
+    feeUsdt: formatUsdt(inv.fee_milli_usd || 0),
+    netUsdt: formatUsdt(Math.max(0, inv.amount_milli_usd - (inv.fee_milli_usd || 0))),
+    metadata: inv.metadata_json ? JSON.parse(inv.metadata_json) : null };
+}
+async function queueZpayWebhook(ctx, inv) {
+  const merchant = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?')
+    .bind(inv.merchant_id).first();
+  if (!merchant || !merchant.webhook_url) return;
+  const payload = { event: 'invoice.paid', invoice: zpayInvoiceOut(ctx, inv) };
+  await ctx.db.prepare(`INSERT OR IGNORE INTO zpay_webhook_deliveries
+    (id,merchant_id,invoice_id,event,payload_json,status,attempts,next_attempt_ms,created_at)
+    VALUES(?,?,?,'invoice.paid',?,'pending',0,?,?)`)
+    .bind('ZPAY-WH-' + randHex(6).toUpperCase(), merchant.id, inv.id,
+      JSON.stringify(payload), ctx.now(), nowIso()).run();
+  await deliverZpayWebhooks(ctx);
+}
+async function deliverZpayWebhooks(ctx) {
+  let delivered = 0, failed = 0;
+  const rows = (await ctx.db.prepare(
+    `SELECT d.*, m.webhook_url, m.webhook_secret FROM zpay_webhook_deliveries d
+     JOIN zpay_merchants m ON m.id=d.merchant_id
+     WHERE d.status='pending' AND d.next_attempt_ms<=? ORDER BY d.created_at LIMIT 10`)
+    .bind(ctx.now()).all()).results || [];
+  for (const d of rows) {
+    try {
+      const sig = await hmacHex(d.webhook_secret || '', d.payload_json);
+      const res = await ctx.fetchImpl(d.webhook_url, { method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-ZPay-Event': d.event,
+          'X-ZPay-Signature': 'sha256=' + sig },
+        body: d.payload_json });
+      if (!res.ok) throw new Error('webhook HTTP ' + res.status);
+      await ctx.db.prepare("UPDATE zpay_webhook_deliveries SET status='delivered', attempts=attempts+1, delivered_at=? WHERE id=?")
+        .bind(nowIso(), d.id).run();
+      delivered++;
+    } catch (e) {
+      const attempts = d.attempts + 1;
+      const backoff = Math.min(3600, 60 * 2 ** attempts) * 1000;
+      await ctx.db.prepare(`UPDATE zpay_webhook_deliveries SET attempts=?, last_error=?,
+        next_attempt_ms=?, status=? WHERE id=?`)
+        .bind(attempts, String(e.message).slice(0, 300), ctx.now() + backoff,
+          attempts >= 8 ? 'failed' : 'pending', d.id).run();
+      failed++;
+    }
+  }
+  return { delivered, failed };
+}
+async function requireMerchant(ctx, req) {
+  const auth = req.headers.get('authorization') || '';
+  const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : (req.headers.get('x-api-key') || '');
+  if (!key.startsWith('zp_live_')) throw err(401, 'Merchant API key required (Bearer zp_live_...).');
+  const merchant = await ctx.db.prepare(
+    "SELECT * FROM zpay_merchants WHERE api_key_hash=? AND status='active'")
+    .bind(await sha256Hex(key)).first();
+  if (!merchant) throw err(401, 'Invalid merchant API key.');
+  return merchant;
+}
+function validWebhookUrl(v) {
+  if (!v) return true;
+  try { const u = new URL(v); return u.protocol === 'https:' && !u.username &&
+    !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(u.hostname); }
+  catch { return false; }
+}
+async function handleZpayRegister(ctx, req) {
+  await rateLimit(ctx, req, 'zpay-register', 5);
+  const body = await readJson(req);
+  if (body.website) throw bad('Invalid submission.');
+  const businessName = String(body.businessName || '').trim();
+  if (!businessName || businessName.length > 120) throw bad('businessName is required.');
+  if (!validEmail(body.email)) throw bad('A valid email is required.');
+  const webhookUrl = String(body.webhookUrl || '').trim() || null;
+  if (!validWebhookUrl(webhookUrl)) throw bad('webhookUrl must be a public https URL.');
+  const email = normEmail(body.email);
+  const existing = await ctx.db.prepare('SELECT id,status FROM zpay_merchants WHERE email=?').bind(email).first();
+  if (existing) return json(ctx, req, 200, { id: existing.id, status: existing.status,
+    message: 'Already registered. Onboarding is manual; we will email your API key after approval.' });
+  const id = 'ZPAY-M-' + randHex(5).toUpperCase();
+  await ctx.db.prepare(`INSERT INTO zpay_merchants(id,business_name,email,webhook_url,payout_address,status,created_at)
+    VALUES(?,?,?,?,?,'pending',?)`)
+    .bind(id, businessName, email, webhookUrl, String(body.payoutAddress || '').slice(0, 120) || null, nowIso()).run();
+  await ctx.notify(`🏢 ZPay merchant application: ${businessName} <${email}> id ${id}. Approve via admin endpoint.`);
+  return json(ctx, req, 201, { id, status: 'pending',
+    message: 'Application received. Onboarding is manual; API key issued after approval.' });
+}
+async function handleZpayApprove(ctx, req, id) {
+  await requireAdmin(ctx, req);
+  const merchant = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?').bind(id).first();
+  if (!merchant) throw err(404, 'Merchant not found.');
+  if (merchant.status === 'active') throw bad('Merchant already active; keys are shown once only.');
+  const apiKey = 'zp_live_' + randHex(24);
+  const webhookSecret = 'zp_whsec_' + randHex(24);
+  await ctx.db.prepare(`UPDATE zpay_merchants SET status='active', api_key_hash=?, webhook_secret=?, approved_at=? WHERE id=?`)
+    .bind(await sha256Hex(apiKey), webhookSecret, nowIso(), id).run();
+  return json(ctx, req, 200, { id, status: 'active', apiKey, webhookSecret,
+    note: 'Shown once. Send to merchant securely; only the hash is stored for the API key.' });
+}
+async function handleZpayCreateInvoice(ctx, req) {
+  await rateLimit(ctx, req, 'zpay-invoices', 120);
+  const merchant = await requireMerchant(ctx, req);
+  const body = await readJson(req);
+  const reference = String(body.reference || req.headers.get('idempotency-key') || '').trim();
+  if (!reference || reference.length > 120) throw bad('reference is required (your order id, max 120 chars).');
+  const existing = await ctx.db.prepare(
+    'SELECT * FROM crypto_invoices WHERE merchant_id=? AND merchant_reference=?')
+    .bind(merchant.id, reference).first();
+  if (existing) return json(ctx, req, 200, zpayInvoiceOut(ctx, existing));
+  const amountUsd = Number(body.amountUsd);
+  if (!Number.isFinite(amountUsd) || amountUsd < 1 || amountUsd > 10000) {
+    throw bad('amountUsd must be between 1 and 10000.');
+  }
+  const feeMilli = Math.max(100, Math.round(amountUsd * 1000 * merchant.fee_bps / 10000));
+  const metadata = body.metadata && typeof body.metadata === 'object' ? body.metadata : null;
+  if (metadata && JSON.stringify(metadata).length > 2000) throw bad('metadata too large.');
+  const inv = await createCryptoInvoice(ctx, { customerId: 'merchant:' + merchant.id,
+    email: merchant.email, amountUsd, network: body.network || body.chain || 'bep20',
+    merchantId: merchant.id, merchantReference: reference,
+    metadataJson: metadata ? JSON.stringify(metadata) : null, feeMilliUsd: feeMilli });
+  const row = await getInvoiceRow(ctx, inv.id);
+  return json(ctx, req, 201, zpayInvoiceOut(ctx, row));
 }
 
 // ---------- support ----------
@@ -1652,6 +1930,9 @@ const fmtBal = (b) => b.error ? `${b.label}: check failed (${b.error})`
   : `${b.label}: ${b.currency === 'USD' ? '$' : ''}${Number(b.balance).toFixed(2)}${b.currency === 'USD' ? '' : ' ' + b.currency}${b.low ? ' ⚠️ LOW' : ''}`;
 async function pollSupplierBalances(ctx, force = false) {
   if (!ctx.db) return { skipped: 'no db' };
+  // Alerts disabled (pre-launch): cron does nothing. Admin force-check
+  // still returns balances below, but sends no Telegram alerts/summary.
+  if (!ctx.c.balAlertsEnabled && !force) return { skipped: 'alerts-disabled', alertsEnabled: false };
   const now = ctx.now();
   const wat = new Date(now + 3600000); // Africa/Lagos = UTC+1, no DST
   const todayWat = wat.toISOString().slice(0, 10);
@@ -1672,11 +1953,11 @@ async function pollSupplierBalances(ctx, force = false) {
     const wasLow = prev && prev.low === 1;
     const lastAlert = prev ? prev.last_alert_at_ms : 0;
     let alertAt = lastAlert;
-    if (b.low && (!wasLow || now - lastAlert >= 24 * 3600000)) {
+    if (ctx.c.balAlertsEnabled && b.low && (!wasLow || now - lastAlert >= 24 * 3600000)) {
       await ctx.notify(`⚠️ Zorva supplier balance LOW\n${fmtBal(b)} (alert under $${b.threshold})\n` +
         `Top up ${b.label} soon or orders will start failing.`);
       alerts.push(b.supplier + ':low'); alertAt = now;
-    } else if (!b.low && wasLow) {
+    } else if (ctx.c.balAlertsEnabled && !b.low && wasLow) {
       await ctx.notify(`✅ Zorva supplier balance recovered\n${fmtBal(b)}`);
       alerts.push(b.supplier + ':recovered'); alertAt = now;
     }
@@ -1688,7 +1969,7 @@ async function pollSupplierBalances(ctx, force = false) {
       .bind(b.supplier, b.balance, b.currency, b.low ? 1 : 0, now, alertAt, nowIso()).run();
   }
   let summary = false;
-  if (balances.length && summaryDue && !summarySent) {
+  if (ctx.c.balAlertsEnabled && balances.length && summaryDue && !summarySent) {
     await ctx.notify(`📊 Zorva supplier balances (daily)\n` + balances.map(fmtBal).join('\n') +
       `\nTop up any LOW supplier. No auto-funding — manual top-up only.`);
     summary = true;
@@ -1702,6 +1983,7 @@ async function pollSupplierBalances(ctx, force = false) {
 }
 // Immediate alert when a real order fails for supplier balance (throttled 1h).
 async function alertBalanceFailure(ctx, supplier, label, detail) {
+  if (!ctx.c.balAlertsEnabled) return;
   try {
     const key = 'fail:' + supplier; const now = ctx.now();
     const prev = await ctx.db.prepare('SELECT * FROM supplier_balance_state WHERE supplier=?').bind(key).first();
@@ -1717,12 +1999,59 @@ const isBalanceError = (e) => e && (e.supplierCode === 'NO_BALANCE' ||
   /insufficient|not enough|no balance|low balance|balance.*(low|insufficient)|funds/i.test(e.message || ''));
 
 
+// Admin overview: sales, deposits, orders, balances, users (Braham 2026-12-27).
+async function handleAdminOverview(ctx, req) {
+  await requireAdmin(ctx, req);
+  const one = async (sql) => (await ctx.db.prepare(sql).first()) || {};
+  const all = async (sql) => (await ctx.db.prepare(sql).all()).results || [];
+  const [users, wallets, ledger, orders, vn, crypto, manual, tickets, merchants, suppliers] = await Promise.all([
+    one(`SELECT COUNT(*) n, SUM(created_at>=datetime('now','-1 day')) today,
+         SUM(created_at>=datetime('now','-7 days')) week FROM users`),
+    one(`SELECT COUNT(*) n, COALESCE(SUM(balance_kobo),0) balance_kobo FROM wallets`),
+    one(`SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount_kobo END),0) credits_kobo,
+         COALESCE(SUM(CASE WHEN type='debit' THEN amount_kobo END),0) debits_kobo,
+         COALESCE(SUM(CASE WHEN type='credit' AND created_at>=datetime('now','-1 day') THEN amount_kobo END),0) credits_today_kobo,
+         COUNT(CASE WHEN type='credit' THEN 1 END) deposits FROM ledger`),
+    one(`SELECT COUNT(*) n, COALESCE(SUM(price_kobo),0) sales_kobo,
+         COALESCE(SUM(refunded_kobo),0) refunded_kobo, COALESCE(SUM(charge_usd),0) cost_usd,
+         SUM(created_at>=datetime('now','-1 day')) today,
+         COALESCE(SUM(CASE WHEN created_at>=datetime('now','-1 day') THEN price_kobo END),0) sales_today_kobo FROM orders`),
+    one(`SELECT COUNT(*) n, COALESCE(SUM(price_kobo),0) sales_kobo,
+         COALESCE(SUM(refunded_kobo),0) refunded_kobo, COALESCE(SUM(cost_usd),0) cost_usd FROM vn_orders`),
+    one(`SELECT COUNT(CASE WHEN status='paid' AND merchant_id IS NULL THEN 1 END) paid,
+         COALESCE(SUM(CASE WHEN status='paid' AND merchant_id IS NULL THEN amount_milli_usd END),0) paid_milli_usd,
+         COUNT(CASE WHEN status='paid' AND merchant_id IS NOT NULL THEN 1 END) merchant_paid,
+         COALESCE(SUM(CASE WHEN status='paid' AND merchant_id IS NOT NULL THEN fee_milli_usd END),0) merchant_fees_milli_usd
+         FROM crypto_invoices`),
+    one(`SELECT COUNT(*) n, SUM(status='received') pending FROM manual_requests`),
+    one(`SELECT COUNT(*) n, SUM(status='open') open FROM support_tickets`),
+    one(`SELECT COUNT(*) n, SUM(status='pending') pending, SUM(status='approved') approved FROM zpay_merchants`),
+    all(`SELECT supplier,balance,currency,low,updated_at FROM supplier_balance_state WHERE supplier NOT LIKE '\\_%' ESCAPE '\\'`),
+  ]);
+  const [recentOrders, recentDeposits, recentUsers, recentVn, recentManual] = await Promise.all([
+    all(`SELECT o.id,o.service_name,o.quantity,o.price_kobo,o.status,o.created_at,w.email
+         FROM orders o LEFT JOIN wallets w ON w.customer_id=o.customer_id ORDER BY o.created_at DESC LIMIT 20`),
+    all(`SELECT l.reference,l.amount_kobo,l.channel,l.created_at,w.email FROM ledger l
+         LEFT JOIN wallets w ON w.customer_id=l.customer_id WHERE l.type='credit'
+         ORDER BY l.created_at DESC LIMIT 20`),
+    all(`SELECT u.email,u.created_at,COALESCE(w.balance_kobo,0) balance_kobo FROM users u
+         LEFT JOIN wallets w ON w.user_id=u.id ORDER BY u.created_at DESC LIMIT 20`),
+    all(`SELECT id,country_name,service_name,price_kobo,status,created_at FROM vn_orders
+         ORDER BY created_at_ms DESC LIMIT 10`),
+    all(`SELECT id,type,channel,target,contact,status,created_at FROM manual_requests
+         ORDER BY created_at DESC LIMIT 10`),
+  ]);
+  return json(ctx, req, 200, { ok: true, at: nowIso(),
+    users, wallets, ledger, orders, virtualNumbers: vn, crypto, manual, tickets, merchants,
+    supplierBalances: suppliers, recentOrders, recentDeposits, recentUsers, recentVn, recentManual });
+}
+
 async function route(ctx, req) {
   const url = new URL(req.url);
   const p = url.pathname;
   const m = req.method;
   if (m === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(ctx, req) });
-  if (['POST', 'PATCH'].includes(m) && p !== '/api/paystack/webhook' &&
+  if (['POST', 'PATCH'].includes(m) && p !== '/api/paystack/webhook' && p !== '/api/payments/kora/webhook' &&
       !String(req.headers.get('content-type') || '').includes('application/json')) {
     throw err(415, 'Content-Type must be application/json.');
   }
@@ -1736,10 +2065,12 @@ async function route(ctx, req) {
       'POST /api/wallet/fund/card', 'POST /api/wallet/fund/virtual-account',
       'POST /api/wallet/fund/crypto', 'GET /api/wallet/fund/crypto/:id',
       'GET /api/wallet/me', 'GET /api/wallet/:customerId',
-      'POST /api/paystack/webhook', 'POST /api/support/tickets', 'POST /api/manual-request',
+      'POST /api/paystack/webhook', 'POST /api/payments/kora/initialize',
+      'POST /api/payments/kora/webhook', 'GET /api/payments/kora/verify/:reference', 'POST /api/support/tickets', 'POST /api/manual-request',
       'GET /api/virtual-numbers/catalog', 'GET /api/virtual-numbers/price',
       'POST /api/virtual-numbers/orders', 'GET /api/virtual-numbers/orders',
       'GET /api/virtual-numbers/orders/:id', 'POST /api/virtual-numbers/orders/:id/cancel',
+      'POST /api/zpay/merchants/register', 'POST /api/zpay/invoices', 'GET /api/zpay/invoices/:id', 'GET /api/zpay/balance',
       'GET /api/support/tickets/:id?email=',
       'GET /api/admin/support/tickets', 'PATCH /api/admin/support/tickets/:id'] });
   }
@@ -1748,6 +2079,7 @@ async function route(ctx, req) {
       db: { configured: Boolean(ctx.db) },
       supplier: { configured: Boolean(ctx.c.supplierApiKey) },
       paystack: { configured: Boolean(ctx.c.paystackSecret) },
+      kora: { configured: Boolean(ctx.c.koraSecret) },
       google: { configured: Boolean(ctx.c.googleClientId && ctx.c.googleClientSecret) },
       crypto: { configured: Object.values(ctx.c.chains).some((c) => c.address),
         networks: Object.values(ctx.c.chains).filter((c) => c.address)
@@ -1757,7 +2089,9 @@ async function route(ctx, req) {
       telegramAlerts: { configured: Boolean(ctx.c.telegramToken && ctx.c.telegramChat) },
       virtualNumbers: { configured: vnConfigured(ctx),
         grizzly: Boolean(ctx.c.grizzlyApiKey), fivesim: fivesimConfigured(ctx) },
-      supplierBalances: { pollMinutes: ctx.c.balPollMin, dailySummaryWat: '08:00',
+      zpay: { configured: true, feeBps: 100, networks: ['bep20','polygon','solana'] },
+      supplierBalances: { alertsEnabled: ctx.c.balAlertsEnabled,
+        pollMinutes: ctx.c.balPollMin, dailySummaryWat: '08:00',
         thresholds: { smmgenUsd: ctx.c.balAlertSmmgen, grizzlyUsd: ctx.c.balAlertGrizzly,
           fivesim: ctx.c.balAlertFivesim } } });
   }
@@ -1801,6 +2135,7 @@ async function route(ctx, req) {
     await requireAdmin(ctx, req);
     return json(ctx, req, 200, await supplierCall(ctx, 'balance'));
   }
+  if (m === 'GET' && p === '/api/admin/overview') return handleAdminOverview(ctx, req);
   if (m === 'GET' && p === '/api/admin/supplier-balances') {
     await requireAdmin(ctx, req);
     return json(ctx, req, 200, await pollSupplierBalances(ctx, true));
@@ -1810,8 +2145,12 @@ async function route(ctx, req) {
   if (m === 'POST' && p === '/api/wallet/fund/card') return handleFundCard(ctx, req);
   if (m === 'POST' && p === '/api/wallet/fund/virtual-account') return handleFundVirtualAccount(ctx, req);
   if (m === 'POST' && p === '/api/paystack/webhook') return handlePaystackWebhook(ctx, req);
+  if (m === 'POST' && p === '/api/payments/kora/initialize') return handleKoraInitialize(ctx, req);
+  if (m === 'POST' && p === '/api/payments/kora/webhook') return handleKoraWebhook(ctx, req);
+  let match = p.match(/^\/api\/payments\/kora\/verify\/([^/]+)$/);
+  if (match && m === 'GET') return handleKoraVerify(ctx, req, decodeURIComponent(match[1]));
   if (m === 'POST' && p === '/api/wallet/fund/crypto') return handleFundCrypto(ctx, req);
-  let match = p.match(/^\/api\/wallet\/fund\/crypto\/([^/]+)$/);
+  match = p.match(/^\/api\/wallet\/fund\/crypto\/([^/]+)$/);
   if (match && m === 'GET') {
     const inv = await getInvoiceRow(ctx, decodeURIComponent(match[1]));
     if (!inv) throw err(404, 'Crypto invoice not found.');
@@ -1827,6 +2166,41 @@ async function route(ctx, req) {
   }
   if (m === 'POST' && p === '/api/support/tickets') return handleCreateTicket(ctx, req);
   if (m === 'POST' && p === '/api/manual-request') return handleManualRequest(ctx, req);
+  if (m === 'POST' && p === '/api/zpay/merchants/register') return handleZpayRegister(ctx, req);
+  if (m === 'GET' && p === '/api/admin/zpay/merchants') {
+    await requireAdmin(ctx, req);
+    const rows = (await ctx.db.prepare(
+      'SELECT id,business_name,email,webhook_url,status,fee_bps,created_at,approved_at FROM zpay_merchants ORDER BY created_at DESC LIMIT 100').all()).results || [];
+    return json(ctx, req, 200, { merchants: rows });
+  }
+  match = p.match(/^\/api\/admin\/zpay\/merchants\/([^/]+)\/approve$/);
+  if (match && m === 'POST') return handleZpayApprove(ctx, req, decodeURIComponent(match[1]));
+  if (m === 'POST' && p === '/api/zpay/invoices') return handleZpayCreateInvoice(ctx, req);
+  if (m === 'GET' && p === '/api/zpay/invoices') {
+    const merchant = await requireMerchant(ctx, req);
+    const rows = (await ctx.db.prepare(
+      'SELECT * FROM crypto_invoices WHERE merchant_id=? ORDER BY created_at_ms DESC LIMIT 50')
+      .bind(merchant.id).all()).results || [];
+    return json(ctx, req, 200, { invoices: rows.map((r) => zpayInvoiceOut(ctx, r)) });
+  }
+  if (m === 'GET' && p === '/api/zpay/balance') {
+    const merchant = await requireMerchant(ctx, req);
+    const agg = await ctx.db.prepare(
+      `SELECT COUNT(*) AS paid_count, COALESCE(SUM(amount_milli_usd),0) AS gross,
+       COALESCE(SUM(fee_milli_usd),0) AS fees FROM crypto_invoices
+       WHERE merchant_id=? AND status='paid'`).bind(merchant.id).first();
+    return json(ctx, req, 200, { merchantId: merchant.id, paidInvoices: agg.paid_count,
+      grossUsdt: formatUsdt(agg.gross), feesUsdt: formatUsdt(agg.fees),
+      netUsdt: formatUsdt(agg.gross - agg.fees),
+      payout: 'Manual settlement in MVP; contact support to withdraw net balance.' });
+  }
+  match = p.match(/^\/api\/zpay\/invoices\/([^/]+)$/);
+  if (match && m === 'GET') {
+    const merchant = await requireMerchant(ctx, req);
+    const inv = await getInvoiceRow(ctx, decodeURIComponent(match[1]));
+    if (!inv || inv.merchant_id !== merchant.id) throw err(404, 'Invoice not found.');
+    return json(ctx, req, 200, zpayInvoiceOut(ctx, inv));
+  }
   if (m === 'GET' && p === '/api/virtual-numbers/catalog') return handleVnCatalog(ctx, req);
   if (m === 'GET' && p === '/api/virtual-numbers/price') return handleVnPrice(ctx, req, url);
   if (m === 'POST' && p === '/api/virtual-numbers/orders') return handleVnBuy(ctx, req);
@@ -1928,6 +2302,7 @@ export function createHandler(env, deps) {
     },
     async scheduled() {
       const crypto = await pollCrypto(ctx);
+      try { await deliverZpayWebhooks(ctx); } catch { /* retry next cron */ }
       let virtualNumbers = null, supplierBalances = null;
       try { virtualNumbers = await pollVirtualNumbers(ctx); }
       catch (e) { virtualNumbers = { error: e.message }; }
@@ -1943,7 +2318,7 @@ export default {
   async fetch(req, env, execCtx) { return createHandler(env).fetch(req); },
   async scheduled(event, env, execCtx) {
     const ctx = makeCtx(env);
-    execCtx.waitUntil(Promise.all([pollCrypto(ctx), pollVirtualNumbers(ctx),
+    execCtx.waitUntil(Promise.all([pollCrypto(ctx).then(async (r) => { await deliverZpayWebhooks(ctx).catch(() => {}); return r; }), pollVirtualNumbers(ctx),
       pollSupplierBalances(ctx).catch((e) => ({ error: e.message }))]).then(
       ([crypto, virtualNumbers, supplierBalances]) => ({ ...crypto, virtualNumbers, supplierBalances })).then(
       (r) => console.log('[zorva-worker] cron poll', JSON.stringify(r)),
