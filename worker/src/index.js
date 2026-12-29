@@ -2,6 +2,7 @@
 // Mirrors ~/workspace/smm-panel/backend (Node) routes, plus customer auth.
 // Secrets are Worker secrets / env only, never in code:
 //   SUPPLIER_API_KEY, PAYSTACK_SECRET_KEY, KORA_SECRET_KEY, ADMIN_TOKEN,
+//   BILLSTACK_SECRET_KEY, POCKETFI_SECRET_KEY, POCKETFI_BUSINESS_ID,
 //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GRIZZLY_API_KEY, FIVESIM_API_KEY
 // Plain vars: see wrangler.toml. Storage: D1 binding `DB`.
@@ -67,6 +68,12 @@ function cfg(env) {
     paystackDvaBank: env.PAYSTACK_DVA_BANK || '',
     koraSecret: String(env.KORA_SECRET_KEY || '').trim(),
     koraBase: (env.KORA_BASE_URL || 'https://api.korapay.com/merchant/api/v1').replace(/\/+$/, ''),
+    billstackSecret: String(env.BILLSTACK_SECRET_KEY || '').trim(),
+    billstackBase: (env.BILLSTACK_BASE_URL || 'https://api.billstack.co/v2').replace(/\/+$/, ''),
+    billstackBank: String(env.BILLSTACK_BANK || '9PSB').trim(),
+    pocketfiSecret: String(env.POCKETFI_SECRET_KEY || '').trim(),
+    pocketfiBusinessId: String(env.POCKETFI_BUSINESS_ID || '').trim(),
+    pocketfiBase: (env.POCKETFI_BASE_URL || 'https://api.pocketfi.ng/api/v1').replace(/\/+$/, ''),
     minFund: num(env.MIN_FUND_NGN, 100), maxFund: num(env.MAX_FUND_NGN, 1000000),
     adminToken: env.ADMIN_TOKEN || '',
     googleClientId: String(env.GOOGLE_CLIENT_ID || '').trim(),
@@ -453,6 +460,239 @@ async function handleKoraVerify(ctx, req, reference) {
   if (!ctx.c.koraSecret) throw err(503, 'Kora payments are not live yet.');
   if (!/^ZRV-KORA-[A-Za-z0-9-]{4,64}$/.test(reference)) throw err(404, 'Payment not found.');
   const settled = await settleKoraCharge(ctx, reference, user.customerId);
+  return json(ctx, req, 200, { reference, ...settled });
+}
+
+// ---------- BillStack + PocketFi (added 2026-12-29 after Kora/Paystack
+// restrictions; both fail-closed until secrets are set) ----------
+// BillStack docs (docs.billstack.co): base https://api.billstack.co/v2,
+// Bearer secret, envelope {status,message,data}; reserved accounts at
+// /reserved-accounts, lookup by merchant `reference` or `email`, providers
+// 9PSB/SAFEHAVEN/PROVIDUS/PALMPAY; webhook PAYMENT_NOTIFICATION signed
+// x-wiaxy-signature-256 = HMAC-SHA256 hex of "{timestamp}.{rawBody}" with
+// x-wiaxy-timestamp (reject >5min old). Payload data carries reference
+// (transaction), merchant_reference (supplied at account creation), amount,
+// account{account_number,...}. No documented transaction-verify endpoint was
+// reachable in the public docs, so crediting requires: valid signature +
+// fresh timestamp + merchant_reference matching an account WE created for a
+// Zorva customer + account_number matching the stored account. Amount
+// credited = amount received (dedicated account, any-amount funding).
+// PocketFi docs (developer.pocketfi.ng): base https://api.pocketfi.ng/api/v1,
+// Bearer token; POST /checkout/request {first_name,last_name,phone,
+// business_id,email,redirect_link,amount(naira string)} ->
+// {status,payment_id,payment_link}; POST /checkout/confirm {payment_id} ->
+// {status,amount,account,payment_id}; webhook header HTTP_POCKETFI_SIGNATURE
+// = HMAC-SHA512 hex of raw body with secret key, payload
+// {order{amount,...},transaction{reference},account_number,customer{email}}.
+// Crediting requires stored pending payment + confirm status success +
+// amount match, exactly once via ledger reference.
+async function gatewayCall(ctx, name, base, secret, method, path, body) {
+  let res;
+  try {
+    res = await ctx.fetchImpl(base + path, { method,
+      headers: { Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json', Accept: 'application/json',
+        'User-Agent': 'ZorvaBackend/1.0' },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) { throw err(502, `Could not reach ${name} (${method} ${path}): ${e.message}`); }
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { throw err(502, `${name} non-JSON (${method} ${path}, HTTP ${res.status})`); }
+  if (!res.ok || data.status === false) {
+    throw err(res.status >= 400 && res.status < 500 && res.status !== 401 ? 400 : 502,
+      `${name} rejected ${method} ${path}: ${data.message || res.status}`);
+  }
+  return data;
+}
+const billstackConfigured = (ctx) => Boolean(ctx.c.billstackSecret);
+const pocketfiConfigured = (ctx) => Boolean(ctx.c.pocketfiSecret && ctx.c.pocketfiBusinessId);
+function parseBillstackAccount(data) {
+  const d = (data && data.data) || data || {};
+  const list = Array.isArray(d.account) ? d.account : (d.account ? [d.account] : [d]);
+  const a = list.find((x) => x && (x.account_number || x.accountNumber)) || {};
+  return { accountNumber: String(a.account_number || a.accountNumber || ''),
+    accountName: a.account_name || a.accountName || d.account_name || null,
+    bankName: a.bank_name || a.bankName || a.bank_id || a.bank || null,
+    reference: d.reference || null, merchantReference: d.merchant_reference || null };
+}
+async function handleBillstackAccount(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 30);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  if (!billstackConfigured(ctx)) throw err(503, 'BillStack payments are not live yet. Use USDT for now.');
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const existing = await ctx.db.prepare(
+    "SELECT * FROM gateway_accounts WHERE customer_id=? AND gateway='billstack'")
+    .bind(user.customerId).first();
+  if (existing && existing.account_number) {
+    return json(ctx, req, 200, { customerId: user.customerId, existing: true,
+      virtualAccount: { accountNumber: existing.account_number,
+        accountName: existing.account_name, bankName: existing.bank_name },
+      note: 'Transfer any amount to this account; credits land automatically (1 credit = ₦1).' });
+  }
+  const merchantReference = 'ZRV-BS-' + user.customerId;
+  const created = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
+    ctx.c.billstackSecret, 'POST', '/reserved-accounts',
+    { reference: merchantReference, email: user.email, bank: ctx.c.billstackBank });
+  const va = parseBillstackAccount(created);
+  if (!va.accountNumber) throw err(502, 'BillStack did not return an account number.');
+  await ctx.db.prepare(`INSERT INTO gateway_accounts(customer_id,gateway,account_number,
+      bank_name,account_name,merchant_reference,created_at) VALUES(?,'billstack',?,?,?,?,?)
+    ON CONFLICT(customer_id,gateway) DO UPDATE SET account_number=excluded.account_number,
+      bank_name=excluded.bank_name, account_name=excluded.account_name,
+      merchant_reference=excluded.merchant_reference`)
+    .bind(user.customerId, va.accountNumber, va.bankName, va.accountName,
+      merchantReference, nowIso()).run();
+  return json(ctx, req, 201, { customerId: user.customerId, existing: false,
+    virtualAccount: va,
+    note: 'Transfer any amount to this account; credits land automatically (1 credit = ₦1).' });
+}
+async function handleBillstackWebhook(ctx, req) {
+  const raw = await req.text();
+  if (!billstackConfigured(ctx)) throw err(503, 'BillStack not configured yet.');
+  const ts = req.headers.get('x-wiaxy-timestamp');
+  const sig = req.headers.get('x-wiaxy-signature-256');
+  const tsNum = Number(ts);
+  if (!ts || !sig || !Number.isFinite(tsNum) ||
+      Math.abs(ctx.now() / 1000 - tsNum) > 300) {
+    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  }
+  const expected = await hmacSha256Hex(ctx.c.billstackSecret, `${ts}.${raw}`);
+  if (!timingSafeEqual(String(sig).trim().toLowerCase(), expected)) {
+    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  }
+  let payload; try { payload = JSON.parse(raw); } catch { throw bad('Webhook body must be JSON.'); }
+  const event = payload.event || '';
+  const data = payload.data || payload;
+  if (!/PAYMENT_NOTIF/i.test(event) && data.type !== 'RESERVED_ACCOUNT_TRANSACTION') {
+    return json(ctx, req, 200, { received: true, ignored: event || 'unknown' });
+  }
+  const reference = data.reference;
+  const merchantReference = data.merchant_reference || data.merchantReference;
+  const accountNumber = String((data.account && data.account.account_number) ||
+    data.account_number || '');
+  if (!reference || !merchantReference) {
+    return json(ctx, req, 200, { received: true, ignored: 'no reference' });
+  }
+  const acct = await ctx.db.prepare(
+    "SELECT * FROM gateway_accounts WHERE gateway='billstack' AND merchant_reference=?")
+    .bind(String(merchantReference)).first();
+  if (!acct) return json(ctx, req, 200, { received: true, ignored: 'unknown account' });
+  if (accountNumber && acct.account_number && accountNumber !== acct.account_number) {
+    return json(ctx, req, 200, { received: true, ignored: 'account mismatch' });
+  }
+  const amountKobo = Math.round(Number(data.amount) * 100);
+  if (!Number.isInteger(amountKobo) || amountKobo <= 0 ||
+      amountKobo > ctx.c.maxFund * 100 * 10) {
+    return json(ctx, req, 200, { received: true, ignored: 'bad amount' });
+  }
+  const ledgerRef = 'ZRV-BILLSTACK-' + String(reference);
+  const result = await creditWallet(ctx, { customerId: acct.customer_id,
+    amountKobo, reference: ledgerRef, channel: 'billstack', event: 'PAYMENT_NOTIFICATION' });
+  if (result.credited) {
+    await ctx.notify(`💰 Zorva wallet funded via BillStack: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
+      `by ${result.wallet.customer_id}. New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${reference}`);
+  }
+  return json(ctx, req, 200, { received: true, credited: result.credited,
+    duplicate: Boolean(result.duplicate) });
+}
+async function settlePocketfiPayment(ctx, paymentId, expectedCustomerId) {
+  const pending = await ctx.db.prepare(
+    "SELECT * FROM gateway_payments WHERE reference=? AND gateway='pocketfi'")
+    .bind(paymentId).first();
+  if (!pending) return { status: 'unknown', credited: false, duplicate: false };
+  if (expectedCustomerId && pending.customer_id !== expectedCustomerId) {
+    throw err(404, 'Payment not found.');
+  }
+  const verified = await gatewayCall(ctx, 'PocketFi', ctx.c.pocketfiBase,
+    ctx.c.pocketfiSecret, 'POST', '/checkout/confirm', { payment_id: paymentId });
+  const status = String(verified.status || '').toLowerCase();
+  if (!['success', 'successful', 'completed', 'paid'].includes(status)) {
+    return { status: status || 'pending', credited: false, duplicate: false };
+  }
+  if (verified.payment_id && String(verified.payment_id) !== paymentId) {
+    return { status: 'ignored', credited: false, duplicate: false, reason: 'reference' };
+  }
+  const amountKobo = Math.round(Number(verified.amount) * 100);
+  if (!Number.isInteger(amountKobo) || amountKobo !== pending.amount_kobo) {
+    await ctx.notify(`⚠️ Zorva: PocketFi amount mismatch ref ${paymentId} ` +
+      `expected ₦${pending.amount_kobo / 100} got ₦${Number(verified.amount) || 0}. Not credited.`);
+    return { status: 'ignored', credited: false, duplicate: false, reason: 'amount' };
+  }
+  const result = await creditWallet(ctx, { customerId: pending.customer_id,
+    email: pending.email, amountKobo, reference: 'ZRV-POCKETFI-' + paymentId,
+    channel: 'pocketfi', event: 'checkout.success' });
+  if (result.credited) {
+    await ctx.db.prepare("UPDATE gateway_payments SET status='paid', updated_at=? WHERE reference=?")
+      .bind(nowIso(), paymentId).run();
+    await ctx.notify(`💰 Zorva wallet funded via PocketFi: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
+      `by ${result.wallet.customer_id}. New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${paymentId}`);
+  }
+  return { status: 'success', credited: result.credited,
+    duplicate: Boolean(result.duplicate), amountNgn: amountKobo / 100,
+    balanceNgn: result.wallet ? result.wallet.balance_kobo / 100 : null };
+}
+async function handlePocketfiInitialize(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 30);
+  const user = await requireUser(ctx, req);
+  const body = await readJson(req);
+  assertCustomerMatches(user, body);
+  if (!pocketfiConfigured(ctx)) throw err(503, 'PocketFi payments are not live yet. Use USDT for now.');
+  const amountNgn = Number(body.amountCredits ?? body.amountNgn);
+  if (!Number.isFinite(amountNgn) || amountNgn < ctx.c.minFund || amountNgn > ctx.c.maxFund) {
+    throw bad(`amountCredits must be between ${ctx.c.minFund} and ${ctx.c.maxFund}.`);
+  }
+  const firstName = String(body.firstName || '').trim().slice(0, 100);
+  const lastName = String(body.lastName || '').trim().slice(0, 100);
+  const phone = String(body.phone || '').replace(/[^\d+]/g, '').slice(0, 20);
+  if (!firstName || !lastName || phone.replace(/\D/g, '').length < 10) {
+    throw bad('PocketFi needs your first name, last name and phone number.');
+  }
+  await ensureWallet(ctx, user.customerId, user.email, user.id);
+  const amount = Math.round(amountNgn); // 1 credit = ₦1
+  const init = await gatewayCall(ctx, 'PocketFi', ctx.c.pocketfiBase,
+    ctx.c.pocketfiSecret, 'POST', '/checkout/request', {
+      first_name: firstName, last_name: lastName, phone,
+      business_id: ctx.c.pocketfiBusinessId, email: user.email,
+      redirect_link: `${ctx.c.siteUrl}/?pocketfi_ref=PENDING#dashboard/add-funds`,
+      amount: String(amount) });
+  const paymentId = init && (init.payment_id || init.paymentId);
+  const paymentLink = init && (init.payment_link || init.paymentLink);
+  if (!paymentId || !paymentLink) throw err(502, 'PocketFi did not return a checkout link.');
+  await ctx.db.prepare(`INSERT INTO gateway_payments(reference,gateway,customer_id,email,
+      amount_kobo,status,created_at,updated_at) VALUES(?,'pocketfi',?,?,?,'pending',?,?)
+    ON CONFLICT(reference) DO NOTHING`)
+    .bind(String(paymentId), user.customerId, user.email, amount * 100, nowIso(), nowIso()).run();
+  return json(ctx, req, 201, { reference: String(paymentId),
+    checkout_url: paymentLink, checkoutUrl: paymentLink,
+    amountNgn: amount, amountCredits: amount, currency: 'NGN', customerId: user.customerId });
+}
+async function handlePocketfiWebhook(ctx, req) {
+  const raw = await req.text();
+  if (!pocketfiConfigured(ctx)) throw err(503, 'PocketFi not configured yet.');
+  const sig = req.headers.get('http_pocketfi_signature') ||
+    req.headers.get('x-pocketfi-signature');
+  if (!sig) return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  const key = await crypto.subtle.importKey('raw',
+    new TextEncoder().encode(ctx.c.pocketfiSecret),
+    { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
+  const expected = hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw)));
+  if (!timingSafeEqual(String(sig).trim().toLowerCase(), expected)) {
+    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  }
+  let payload; try { payload = JSON.parse(raw); } catch { throw bad('Webhook body must be JSON.'); }
+  const reference = (payload.transaction && payload.transaction.reference) ||
+    payload.reference || payload.payment_id;
+  if (!reference) return json(ctx, req, 200, { received: true, ignored: 'no reference' });
+  const settled = await settlePocketfiPayment(ctx, String(reference), null);
+  return json(ctx, req, 200, { received: true, credited: settled.credited,
+    duplicate: settled.duplicate, status: settled.status });
+}
+async function handlePocketfiVerify(ctx, req, reference) {
+  await rateLimit(ctx, req, 'fund', 60);
+  const user = await requireUser(ctx, req);
+  if (!pocketfiConfigured(ctx)) throw err(503, 'PocketFi payments are not live yet.');
+  const settled = await settlePocketfiPayment(ctx, reference, user.customerId);
   return json(ctx, req, 200, { reference, ...settled });
 }
 
@@ -2052,6 +2292,7 @@ async function route(ctx, req) {
   const m = req.method;
   if (m === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(ctx, req) });
   if (['POST', 'PATCH'].includes(m) && p !== '/api/paystack/webhook' && p !== '/api/payments/kora/webhook' &&
+      p !== '/api/payments/billstack/webhook' && p !== '/api/payments/pocketfi/webhook' &&
       !String(req.headers.get('content-type') || '').includes('application/json')) {
     throw err(415, 'Content-Type must be application/json.');
   }
@@ -2066,7 +2307,10 @@ async function route(ctx, req) {
       'POST /api/wallet/fund/crypto', 'GET /api/wallet/fund/crypto/:id',
       'GET /api/wallet/me', 'GET /api/wallet/:customerId',
       'POST /api/paystack/webhook', 'POST /api/payments/kora/initialize',
-      'POST /api/payments/kora/webhook', 'GET /api/payments/kora/verify/:reference', 'POST /api/support/tickets', 'POST /api/manual-request',
+      'POST /api/payments/kora/webhook', 'GET /api/payments/kora/verify/:reference',
+      'POST /api/payments/billstack/account', 'POST /api/payments/billstack/webhook',
+      'POST /api/payments/pocketfi/initialize', 'POST /api/payments/pocketfi/webhook',
+      'GET /api/payments/pocketfi/verify/:reference', 'POST /api/support/tickets', 'POST /api/manual-request',
       'GET /api/virtual-numbers/catalog', 'GET /api/virtual-numbers/price',
       'POST /api/virtual-numbers/orders', 'GET /api/virtual-numbers/orders',
       'GET /api/virtual-numbers/orders/:id', 'POST /api/virtual-numbers/orders/:id/cancel',
@@ -2080,6 +2324,8 @@ async function route(ctx, req) {
       supplier: { configured: Boolean(ctx.c.supplierApiKey) },
       paystack: { configured: Boolean(ctx.c.paystackSecret) },
       kora: { configured: Boolean(ctx.c.koraSecret) },
+      billstack: { configured: billstackConfigured(ctx) },
+      pocketfi: { configured: pocketfiConfigured(ctx) },
       google: { configured: Boolean(ctx.c.googleClientId && ctx.c.googleClientSecret) },
       crypto: { configured: Object.values(ctx.c.chains).some((c) => c.address),
         networks: Object.values(ctx.c.chains).filter((c) => c.address)
@@ -2149,6 +2395,12 @@ async function route(ctx, req) {
   if (m === 'POST' && p === '/api/payments/kora/webhook') return handleKoraWebhook(ctx, req);
   let match = p.match(/^\/api\/payments\/kora\/verify\/([^/]+)$/);
   if (match && m === 'GET') return handleKoraVerify(ctx, req, decodeURIComponent(match[1]));
+  if (m === 'POST' && p === '/api/payments/billstack/account') return handleBillstackAccount(ctx, req);
+  if (m === 'POST' && p === '/api/payments/billstack/webhook') return handleBillstackWebhook(ctx, req);
+  if (m === 'POST' && p === '/api/payments/pocketfi/initialize') return handlePocketfiInitialize(ctx, req);
+  if (m === 'POST' && p === '/api/payments/pocketfi/webhook') return handlePocketfiWebhook(ctx, req);
+  match = p.match(/^\/api\/payments\/pocketfi\/verify\/(.+)$/);
+  if (match && m === 'GET') return handlePocketfiVerify(ctx, req, decodeURIComponent(match[1]));
   if (m === 'POST' && p === '/api/wallet/fund/crypto') return handleFundCrypto(ctx, req);
   match = p.match(/^\/api\/wallet\/fund\/crypto\/([^/]+)$/);
   if (match && m === 'GET') {

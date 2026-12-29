@@ -155,6 +155,13 @@ def main():
                                  "errors": r.get("errors")}
         if not r.get("success"):
             print(json.dumps(out, indent=2)); return 3
+    # 0007 gateway payments/accounts (idempotent CREATE IF NOT EXISTS)
+    sql7 = open(os.path.join(HERE, "migrations", "0007_gateway_payments.sql")).read()
+    s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query", {"sql": sql7})
+    out["d1_schema_0007"] = {"status": s, "success": r.get("success"),
+                             "errors": r.get("errors")}
+    if not r.get("success"):
+        print(json.dumps(out, indent=2)); return 3
     # upload script
     code = open(os.path.join(HERE, "src", "index.js"), "rb").read()
     metadata = {"main_module": "index.js", "compatibility_date": "2025-01-01",
@@ -179,7 +186,8 @@ def main():
     out["url"] = f"https://{SCRIPT}.{sub}.workers.dev" if sub else None
     out["secrets_still_needed"] = ["SUPPLIER_API_KEY", "PAYSTACK_SECRET_KEY", "KORA_SECRET_KEY",
                                    "ADMIN_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-                                   "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GRIZZLY_API_KEY"]
+                                   "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GRIZZLY_API_KEY",
+                                   "BILLSTACK_SECRET_KEY", "POCKETFI_SECRET_KEY", "POCKETFI_BUSINESS_ID"]
     print(json.dumps(out, indent=2))
     return 0
 

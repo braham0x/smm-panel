@@ -19,6 +19,7 @@ function fakeD1() {
   sqlite.exec(readFileSync(new URL('../migrations/0004_virtual_numbers.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0005_supplier_balances.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0006_zpay_merchants.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0007_gateway_payments.sql', import.meta.url), 'utf8'));
   const wrap = (sql, binds = []) => ({
     bind(...b) { return wrap(sql, b); },
     async first() { return sqlite.prepare(sql).get(...binds) ?? null; },
@@ -40,6 +41,8 @@ function fakeD1() {
 // --- mocks ---
 const PAYSTACK_SECRET = 'sk_test_mocksecret';
 const KORA_SECRET = 'sk_test_koramock';
+const BILLSTACK_SECRET = 'Bill_Stack-SEC-KEY-test';
+const POCKETFI_SECRET = 'pocketfi-test-secret';
 let supplierBalanceCalls = 0;
 const evmLogs = [];
 let bscBlock = 1000;
@@ -125,6 +128,34 @@ async function mockFetch(url, init = {}) {
         metadata: { customerId: globalThis.__cid, purpose: 'wallet-fund' } } });
     }
   }
+  if (u.includes('api.billstack.co')) {
+    assert.equal(init.headers.Authorization, 'Bearer ' + BILLSTACK_SECRET);
+    if (u.endsWith('/v2/reserved-accounts')) {
+      const body = JSON.parse(init.body);
+      assert.match(body.reference, /^ZRV-BS-/); assert.equal(body.bank, '9PSB');
+      globalThis.__bsInit = body;
+      return reply({ status: true, message: 'ok', data: { reference: 'BS-REF-1',
+        merchant_reference: body.reference, customer: body.email,
+        account: [{ account_number: '7012345678', account_name: 'Zorva/A', bank_id: '9PSB' }] } });
+    }
+  }
+  if (u.includes('api.pocketfi.ng')) {
+    assert.equal(init.headers.Authorization, 'Bearer ' + POCKETFI_SECRET);
+    if (u.endsWith('/checkout/request')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.business_id, '29492'); assert.equal(body.amount, '1500');
+      globalThis.__pfiInit = body;
+      return reply({ status: 'success', payment_id: 'PFI|test123',
+        payment_link: 'https://pocketfi.ng/checkout/PFI|test123' });
+    }
+    if (u.endsWith('/checkout/confirm')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.payment_id, 'PFI|test123');
+      return reply({ status: globalThis.__pfiStatus || 'success',
+        amount: globalThis.__pfiAmount || '1500.00', account: '7000223370',
+        payment_id: 'PFI|test123' });
+    }
+  }
   if (u.includes('api.paystack.co')) {
     if (u.endsWith('/transaction/initialize')) {
       const body = JSON.parse(init.body);
@@ -188,7 +219,8 @@ async function makeGoogleIdToken() {
   return `${head}.${body}.${b64url(sig)}`;
 }
 const env = { DB: fakeD1(), SUPPLIER_API_KEY: 'mock', PAYSTACK_SECRET_KEY: PAYSTACK_SECRET,
-  KORA_SECRET_KEY: KORA_SECRET,
+  KORA_SECRET_KEY: KORA_SECRET, BILLSTACK_SECRET_KEY: BILLSTACK_SECRET,
+  POCKETFI_SECRET_KEY: POCKETFI_SECRET, POCKETFI_BUSINESS_ID: '29492',
   ADMIN_TOKEN: 'admin-token-1234567890',
   GOOGLE_CLIENT_ID: 'google-client-id', GOOGLE_CLIENT_SECRET: 'google-secret',
   ZORVA_USDT_BEP20_ADDRESS: '0x0eaaa798b612c8eb3adfd9a0c3b7702fb94e3e01',
@@ -210,6 +242,8 @@ await test('health + CORS allowlist', async () => {
   assert.equal(r.headers.get('access-control-allow-origin'), 'https://zorvahub.org');
   assert.deepEqual(r.data.crypto.networks.map((n) => n.network), ['bep20', 'polygon', 'solana']);
   assert.equal(r.data.kora.configured, true);
+  assert.equal(r.data.billstack.configured, true);
+  assert.equal(r.data.pocketfi.configured, true);
 });
 await test('register + login + wrong password + duplicate', async () => {
   const r = await call('POST', '/api/auth/register', { body: { email: 'A@Test.com', password: 'password123' } });
@@ -691,6 +725,96 @@ await test('kora unconfigured fails closed (health false, init/webhook 503)', as
       body: JSON.stringify({ event: 'charge.success', data: { reference: 'ZRV-KORA-X' } }) }));
   assert.equal(wh.status, 503);
 });
+
+
+await test('billstack account + signed webhook credits once, bad sig/stale 401, unknown acct ignored', async () => {
+  const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
+  const gc = async (method, path, { body, token } = {}) => {
+    const res = await gapp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const reg = await gc('POST', '/api/auth/register',
+    { body: { email: 'bs@test.com', password: 'password123' } });
+  const tk = reg.data.token;
+  assert.equal((await gc('POST', '/api/payments/billstack/account', { body: {} })).status, 401);
+  const acct = await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
+  assert.equal(acct.status, 201);
+  assert.equal(acct.data.virtualAccount.accountNumber, '7012345678');
+  const again = await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
+  assert.equal(again.data.existing, true);
+  const payload = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
+    type: 'RESERVED_ACCOUNT_TRANSACTION', reference: 'BS-TXN-1',
+    merchant_reference: globalThis.__bsInit.reference, amount: '2000',
+    account: { account_number: '7012345678' } } });
+  const send = (ts, sg) => gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/billstack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json',
+      'x-wiaxy-timestamp': String(ts), 'x-wiaxy-signature-256': sg }, body: payload }));
+  const now = Math.floor(Date.now() / 1000);
+  const sig = createHmac('sha256', BILLSTACK_SECRET).update(`${now}.${payload}`).digest('hex');
+  assert.equal((await send(now, 'bad')).status, 401);
+  const stale = now - 3600;
+  assert.equal((await send(stale,
+    createHmac('sha256', BILLSTACK_SECRET).update(`${stale}.${payload}`).digest('hex'))).status, 401);
+  let r = await send(now, sig); assert.equal((await r.json()).credited, true);
+  r = await send(now, sig); assert.equal((await r.json()).duplicate, true);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 200000);
+});
+await test('pocketfi initialize + webhook/verify credits once, amount mismatch refused, bad sig 401', async () => {
+  const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
+  const gc = async (method, path, { body, token } = {}) => {
+    const res = await gapp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const reg = await gc('POST', '/api/auth/register',
+    { body: { email: 'pfi@test.com', password: 'password123' } });
+  const tk = reg.data.token;
+  assert.equal((await gc('POST', '/api/payments/pocketfi/initialize',
+    { token: tk, body: { amountCredits: 1500 } })).status, 400); // name/phone required
+  const init = await gc('POST', '/api/payments/pocketfi/initialize', { token: tk,
+    body: { amountCredits: 1500, firstName: 'Test', lastName: 'User', phone: '09029163518' } });
+  assert.equal(init.status, 201);
+  assert.equal(init.data.checkout_url, 'https://pocketfi.ng/checkout/PFI|test123');
+  // amount mismatch on confirm -> not credited
+  globalThis.__pfiAmount = '999.00';
+  let ver = await gc('GET', '/api/payments/pocketfi/verify/' +
+    encodeURIComponent('PFI|test123'), { token: tk });
+  assert.equal(ver.data.credited, false); assert.equal(ver.data.reason, 'amount');
+  globalThis.__pfiAmount = '1500.00';
+  const payload = JSON.stringify({ order: { amount: '1500.00' },
+    transaction: { reference: 'PFI|test123' }, account_number: '7000223370',
+    customer: { email: 'pfi@test.com' } });
+  const sig = createHmac('sha512', POCKETFI_SECRET).update(payload).digest('hex');
+  const send = (sg) => gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/pocketfi/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json',
+      'http_pocketfi_signature': sg }, body: payload }));
+  assert.equal((await send('bad')).status, 401);
+  let r = await send(sig); assert.equal((await r.json()).credited, true);
+  r = await send(sig); assert.equal((await r.json()).duplicate, true);
+  ver = await gc('GET', '/api/payments/pocketfi/verify/' +
+    encodeURIComponent('PFI|test123'), { token: tk });
+  assert.equal(ver.data.duplicate, true);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 150000);
+});
+await test('billstack/pocketfi unconfigured fail closed (health false, 503s)', async () => {
+  const bare = createHandler({ DB: fakeD1() }, { fetchImpl: mockFetch });
+  const h = await (await bare.fetch(new Request('https://api.zorvahub.org/api/health'))).json();
+  assert.equal(h.billstack.configured, false);
+  assert.equal(h.pocketfi.configured, false);
+  for (const path of ['/api/payments/billstack/webhook', '/api/payments/pocketfi/webhook']) {
+    const wh = await bare.fetch(new Request('https://api.zorvahub.org' + path,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }));
+    assert.equal(wh.status, 503, path);
+  }
+});
+
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
