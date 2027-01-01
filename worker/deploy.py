@@ -40,9 +40,9 @@ VARS = {
     # Bank preference: 9PSB last (PalmPay fraud-flagged Braham's 9PSB
     # account 2027-01-01); PALMPAY needs customer NIN/BVN, excluded.
     "BILLSTACK_BANK": "PROVIDUS,SAFEHAVEN,9PSB",
-    # Flat fee passed to customer per transfer (NGN53.75 evidence;
+    # Flat fee passed to customer per transfer (NGN53 evidence;
     # confirm vs dashboard settlement, adjust if actual differs).
-    "BILLSTACK_FEE_KOBO": "5375",
+    "BILLSTACK_FEE_KOBO": "5300",
     # Google consent shows the redirect domain; keep it on zorvahub.org,
     # never the workers.dev subdomain (contains Braham's personal name).
     # This exact URI must be registered in Google Cloud Console OAuth client.

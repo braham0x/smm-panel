@@ -139,6 +139,14 @@ async function mockFetch(url, init = {}) {
         account: [{ account_number: '7012345678', account_name: 'Zorva/A', bank_id: 'PROVIDUS' }],
         transactions: globalThis.__bsTxns || [] } });
     }
+    if (u.endsWith('/v2/thirdparty/getTransaction/')) {
+      const sid = JSON.parse(init.body).session_id;
+      const t = (globalThis.__bsTxns || []).find((x) => x.transaction_ref === sid);
+      if (!t) return reply({ status: false, message: 'not found' }, 404);
+      return reply({ status: true, message: 'Transaction retrieved', data: {
+        session_id: sid, transaction_ref: sid, amount: Number(t.amount),
+        status: 'SUCCESS', nuban: '7012345678' } });
+    }
     if (u.endsWith('/v2/thirdparty/generateVirtualAccount/')) {
       const body = JSON.parse(init.body);
       assert.match(body.reference, /^ZRV-BS-/);
@@ -884,7 +892,7 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
   assert.equal(staleRes.status, 200); assert.equal((await staleRes.json()).credited, true);
   let r = await send(now, sig); assert.equal((await r.json()).duplicate, true);
   r = await send(now, sig); assert.equal((await r.json()).duplicate, true);
-  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 194625); // 2000 - 53.75 fee
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 194700); // 2000 - 53 fee
   // second transfer into same account (new transaction_ref) credits again
   const payload2 = payload.replaceAll('BS-TXN-1', 'BS-TXN-2');
   const sig2 = createHmac('sha256', BILLSTACK_SECRET).update(`${now}.${payload2}`).digest('hex');
@@ -893,7 +901,7 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
     { method: 'POST', headers: { 'Content-Type': 'application/json',
       'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig2 }, body: payload2 }));
   assert.equal((await r2.json()).credited, true);
-  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 389250); // fee each transfer
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 389400); // fee each transfer
 });
 await test('billstack check fallback credits txn list once; variant payload by account number', async () => {
   const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
@@ -911,7 +919,7 @@ await test('billstack check fallback credits txn list once; variant payload by a
   globalThis.__bsTxns = [{ transaction_ref: 'BS-POLL-1', amount: '100' }];
   try {
     const c1 = await gc('POST', '/api/payments/billstack/check', { token: tk, body: {} });
-    assert.equal(c1.data.creditedKobo, 4625); assert.equal(c1.data.balanceKobo, 4625); // 100 - 53.75
+    assert.equal(c1.data.creditedKobo, 4700); assert.equal(c1.data.balanceKobo, 4700); // 100 - 53
     const c2 = await gc('POST', '/api/payments/billstack/check', { token: tk, body: {} });
     assert.equal(c2.data.creditedKobo, 0);
   } finally { globalThis.__bsTxns = []; }
@@ -926,7 +934,7 @@ await test('billstack check fallback credits txn list once; variant payload by a
     { method: 'POST', headers: { 'Content-Type': 'application/json',
       'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig }, body: payload }));
   assert.equal((await r.json()).credited, true);
-  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 149250); // +1500-53.75
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 149400); // +1500-53
   // SECURITY: forged unsigned webhook (customer knows own account/ref)
   // must NOT credit; only API-confirmed transaction credits.
   const up = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
@@ -939,14 +947,14 @@ await test('billstack check fallback credits txn list once; variant payload by a
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: up }));
   const uj = await ur.json();
   assert.equal(uj.credited, false); assert.equal(uj.pending, true);
-  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 149250);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 149400);
   globalThis.__bsTxns = [{ transaction_ref: 'BS-UNSIGNED-1', amount: 101 }];
   const ur2 = await gapp.fetch(new Request(
     'https://api.zorvahub.org/api/payments/billstack/webhook',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: up }));
   assert.equal((await ur2.json()).credited, true);
   globalThis.__bsTxns = [];
-  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 153975); // +101-53.75
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 154200); // +101-53
   // Legacy x-wiaxy-signature = md5(secret) also authenticates.
   const lp = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
     merchant_reference: globalThis.__bsInit.reference,

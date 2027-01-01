@@ -1022,7 +1022,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           </div>
           <div class="panel">
             <h3>Bank transfer — BillStack (₦)</h3>
-            <p class="note" style="margin-top:0" id="billstackSub">Your own account number · 1 credit = ₦1 · ₦53.75 transfer fee added · minimum 100 credits</p>
+            <p class="note" style="margin-top:0" id="billstackSub">Your own account number · 1 credit = ₦1 · ₦53 transfer fee added · minimum 100 credits</p>
             <label class="f-label" for="fundAmount" style="margin-top:0">Credits (₦)</label>
             <input class="f-input" id="fundAmount" type="number" inputmode="numeric" min="100" step="100" value="100" />
             <div class="preset-row" aria-label="Quick amounts">
@@ -1810,7 +1810,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       }
       function fundMethod() { return "billstack"; }
       var zpayRate = 1500; // credits per $1, refreshed from /api/health
-      var billstackFee = 53.75; // flat per transfer, refreshed from /api/health
+      var billstackFee = 53; // flat per transfer, refreshed from /api/health
       function fmtNgn(v) { return "₦" + Number(v).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
       function zpayAmountUsd() {
         var v = parseFloat(document.getElementById("zpayAmount").value);
@@ -1961,7 +1961,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function renderFundState() {
         var bs = document.getElementById("billstackSub");
         if (bs) bs.textContent = billstackConfigured === false
-          ? "Coming soon — use ZPay USDT below" : "Your own account number · 1 credit = ₦1 · ₦53.75 transfer fee added · minimum 100 credits";
+          ? "Coming soon — use ZPay USDT below" : "Your own account number · 1 credit = ₦1 · ₦53 transfer fee added · minimum 100 credits";
         var btn = document.getElementById("fundBtn");
         if (btn) btn.textContent = billstackConfigured === false ? "BillStack coming soon" : "Get my account number";
       }

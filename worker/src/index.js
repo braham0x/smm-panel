@@ -89,10 +89,10 @@ function cfg(env) {
     billstackDefaultPhone: String(env.BILLSTACK_DEFAULT_PHONE || '08000000000').trim(),
     // Flat collection fee per BillStack transfer, passed to customer
     // (Braham 2027-01-01). BillStack publishes no rate; VTU evidence
-    // (Peyflex) shows NGN53.75 flat deducted from amount sent
+    // (Peyflex) shows NGN53.75 flat (charged as whole NGN53: BillStack reports whole-naira amounts, proven 2027-01-01 ₦203.75 sent -> amount 203) deducted from amount sent
     // (likely NGN50 + 7.5% VAT). Configurable: confirm in dashboard
     // settlement and adjust BILLSTACK_FEE_KOBO if actual differs.
-    billstackFeeKobo: Math.max(0, Math.round(num(env.BILLSTACK_FEE_KOBO, 5375))),
+    billstackFeeKobo: Math.max(0, Math.round(num(env.BILLSTACK_FEE_KOBO, 5300))),
     pocketfiSecret: String(env.POCKETFI_SECRET_KEY || '').trim(),
     pocketfiBusinessId: String(env.POCKETFI_BUSINESS_ID || '').trim(),
     pocketfiBase: (env.POCKETFI_BASE_URL || 'https://api.pocketfi.ng/api/v1').replace(/\/+$/, ''),
@@ -675,6 +675,23 @@ async function logWebhook(ctx, row) {
         row.amountKobo ?? null, String(row.detail || '').slice(0, 2000), nowIso()).run();
   } catch (e) { console.log('webhook log failed', e.message); }
 }
+// BillStack getTransaction (docs.billstack.co/get-transaction.md):
+// POST /thirdparty/getTransaction/ {session_id} -> data{amount,status,
+// nuban,transaction_ref}. Live webhooks arrive UNSIGNED (no x-wiaxy-*
+// headers, proven 2027-01-01), so this API confirmation is the proof.
+async function billstackVerifyTxn(ctx, sessionId) {
+  if (!sessionId) return null;
+  try {
+    const res = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
+      ctx.c.billstackSecret, 'POST', '/thirdparty/getTransaction/',
+      { session_id: String(sessionId) });
+    const d = res.data || res;
+    if (!d || !/^(success|paid|completed|successful)$/i.test(String(d.status || ''))) return { _unverified: true,
+      status: d && d.status, amount: d && d.amount, nuban: d && d.nuban,
+      message: res.message };
+    return d;
+  } catch (e) { return { _unverified: true, error: e.message }; }
+}
 async function handleBillstackWebhook(ctx, req) {
   const raw = await req.text();
   if (!billstackConfigured(ctx)) throw err(503, 'BillStack not configured yet.');
@@ -755,6 +772,13 @@ async function handleBillstackWebhook(ctx, req) {
     let verified = false;
     const wantRef = String(data.transaction_ref || data.wiaxy_ref ||
       data.session_id || data.sessionId || '');
+    const apiTxn = await billstackVerifyTxn(ctx, wantRef);
+    if (apiTxn && !apiTxn._unverified) {
+      const apiAmt = Math.round(Number(String(apiTxn.amount ?? '')
+        .replace(/[^0-9.]/g, '')) * 100);
+      verified = String(apiTxn.nuban || apiTxn.account_number || '') ===
+          String(acct.account_number || '') && apiAmt === amountKobo;
+    }
     try {
       const res = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
         ctx.c.billstackSecret, 'POST', '/thirdparty/getVirtualAccount/',
@@ -762,20 +786,21 @@ async function handleBillstackWebhook(ctx, req) {
       const d = res.data || res;
       const lists = [d.transactions, d.payments, d.history,
         d.transaction_history, res.transactions].filter(Array.isArray);
-      verified = accountNumber === String(acct.account_number || '') &&
+      verified = verified || (accountNumber === String(acct.account_number || '') &&
         lists.some((list) => list.some((t) => {
           const tRef = String(t.transaction_ref || t.wiaxy_ref ||
             t.reference || t.session_id || '');
           const tAmt = Math.round(Number(String(t.amount ??
             t.amount_paid ?? '').replace(/[^0-9.]/g, '')) * 100);
           return wantRef && tRef === wantRef && tAmt === amountKobo;
-        }));
+        })));
     } catch (e) { verified = false; }
     if (!verified) {
       await logWebhook(ctx, { outcome: 'pending_unsigned_unverified',
         event: String(event), reference: reference && String(reference),
         merchantReference, accountNumber, amountKobo,
-        detail: 'headers=' + headerNames + ' body=' + raw.slice(0, 600) });
+        detail: 'apiTxn=' + JSON.stringify(apiTxn).slice(0, 300) +
+          ' headers=' + headerNames + ' body=' + raw.slice(0, 400) });
       await ctx.notify(`⚠️ Zorva: unsigned BillStack webhook NOT credited ` +
         `(₦${(amountKobo / 100).toLocaleString('en-NG')}, acct ${accountNumber}, ` +
         `ref ${wantRef || reference || '?'}). Verify in BillStack dashboard; ` +
@@ -846,6 +871,35 @@ async function handleBillstackCheck(ctx, req) {
       }
       if (!lists.length) note = 'BillStack account confirmed; no transaction list in response.';
     } catch (e) { note = 'BillStack check failed: ' + e.message; }
+    // Replay held unsigned webhooks: credit only if BillStack's
+    // getTransaction API confirms that exact session/amount/account.
+    try {
+      const pend = await ctx.db.prepare(
+        `SELECT reference,amount_kobo,detail FROM webhook_events
+         WHERE gateway='billstack' AND outcome='pending_unsigned_unverified'
+           AND merchant_reference=? ORDER BY id DESC LIMIT 10`)
+        .bind(acct.merchant_reference).all();
+      for (const row of (pend.results || [])) {
+        let sessionId = null;
+        try {
+          const body = JSON.parse(String(row.detail || '').split(' body=')[1] || '{}');
+          const d = body.data || body;
+          sessionId = d.transaction_ref || d.wiaxy_ref || d.session_id;
+        } catch (e) { /* fall through */ }
+        const txn = await billstackVerifyTxn(ctx, sessionId);
+        if (!txn || txn._unverified) continue;
+        const amt = Math.round(Number(String(txn.amount ?? '')
+          .replace(/[^0-9.]/g, '')) * 100);
+        if (String(txn.nuban || txn.account_number || '') !==
+            String(acct.account_number || '') || amt !== row.amount_kobo) continue;
+        const net = billstackNetKobo(ctx, amt);
+        if (net <= 0) continue;
+        const r = await creditWallet(ctx, { customerId: user.customerId,
+          amountKobo: net, reference: 'ZRV-BILLSTACK-' + String(sessionId),
+          channel: 'billstack', event: 'PAYMENT_NOTIFICATION_POLL' });
+        if (r.credited) { creditedKobo += net; checked = true; note = null; }
+      }
+    } catch (e) { /* pending replay best-effort */ }
   }
   const wallet = await getWalletRow(ctx, user.customerId);
   return json(ctx, req, 200, { checked, creditedKobo, feeKobo: ctx.c.billstackFeeKobo, note,
