@@ -128,3 +128,18 @@ Migration 0007_gateway_payments.sql applied live via deploy.py.
   account per customer, any amount, webhook auto-credit, min ₦100,
   9PSB default no BVN. Mature platforms log/reconcile webhook attempts;
   now we do too. Fastsmslogs: no public deposit docs found (login-walled).
+
+## Update 2027-01-01 BillStack fee pass-through
+- Braham asked: percentage to BillStack, add on top? BillStack publishes
+  no collection rate (site/docs checked). VTU evidence: Peyflex charges
+  NGN53.75 flat per BillStack deposit, deducted from amount sent
+  (likely NGN50 + 7.5% VAT); Xpiria/FlashyPanels standard = funding
+  charge flat/% taken from credited amount, shown upfront.
+- Implemented: BILLSTACK_FEE_KOBO=5375 configurable. Customer chooses
+  credits, payment page "Send this amount" = credits + NGN53.75
+  (100 -> NGN153.75, 1,000 -> NGN1,053.75, 10,000 -> NGN10,053.75).
+  Webhook/check credit received - fee (any-amount safe), fee logged,
+  health exposes feeNgn. Previously full amount credited, fee (if any)
+  came out of Braham's settlement margin.
+- Caveat: confirm actual fee in BillStack dashboard settlement for the
+  NGN100/101 test transfers; adjust BILLSTACK_FEE_KOBO if different.

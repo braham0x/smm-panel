@@ -997,7 +997,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           </div>
           <div class="panel">
             <h3>Bank transfer — BillStack (₦)</h3>
-            <p class="note" style="margin-top:0" id="billstackSub">Your own account number · 1 credit = ₦1 · minimum 100 credits</p>
+            <p class="note" style="margin-top:0" id="billstackSub">Your own account number · 1 credit = ₦1 · ₦53.75 transfer fee added · minimum 100 credits</p>
             <label class="f-label" for="fundAmount" style="margin-top:0">Credits (₦)</label>
             <input class="f-input" id="fundAmount" type="number" inputmode="numeric" min="100" step="100" value="100" />
             <div class="preset-row" aria-label="Quick amounts">
@@ -1741,6 +1741,8 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       }
       function fundMethod() { return "billstack"; }
       var zpayRate = 1500; // credits per $1, refreshed from /api/health
+      var billstackFee = 53.75; // flat per transfer, refreshed from /api/health
+      function fmtNgn(v) { return "₦" + Number(v).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
       function zpayAmountUsd() {
         var v = parseFloat(document.getElementById("zpayAmount").value);
         return isNaN(v) || v < 0 ? 0 : Math.round(v * 100) / 100;
@@ -1763,8 +1765,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         if (fd) {
           fd.innerHTML =
             '<div class="row"><span>Method</span><b>' + FUND_LABELS.billstack + "</b></div>" +
-            '<div class="row"><span>You pay</span><b>₦' + Number(amt).toLocaleString("en-NG") + "</b></div>" +
-            '<div class="row"><span>Credits</span><b>' + credits(amt) + "</b></div>";
+            '<div class="row"><span>Credits</span><b>' + credits(amt) + "</b></div>" +
+            '<div class="row"><span>Transfer fee</span><b>' + fmtNgn(billstackFee) + "</b></div>" +
+            '<div class="row"><span>You transfer</span><b>' + fmtNgn(amt + billstackFee) + "</b></div>";
         }
         var zd = document.getElementById("zpayDetail");
         if (zd) {
@@ -1889,13 +1892,14 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function renderFundState() {
         var bs = document.getElementById("billstackSub");
         if (bs) bs.textContent = billstackConfigured === false
-          ? "Coming soon — use ZPay USDT below" : "Your own account number · 1 credit = ₦1 · minimum 100 credits";
+          ? "Coming soon — use ZPay USDT below" : "Your own account number · 1 credit = ₦1 · ₦53.75 transfer fee added · minimum 100 credits";
         var btn = document.getElementById("fundBtn");
         if (btn) btn.textContent = billstackConfigured === false ? "BillStack coming soon" : "Get my account number";
       }
       if (AUTO_MODE) {
         apiFetch("/api/health").then(function (h) {
           billstackConfigured = !!(h && h.billstack && h.billstack.configured);
+          if (h && h.billstack && h.billstack.feeNgn != null) billstackFee = Number(h.billstack.feeNgn);
           if (h && h.zpay && h.zpay.creditsPerUsd) zpayRate = Number(h.zpay.creditsPerUsd) || zpayRate;
           renderFundState(); renderWallet();
         }).catch(function () {});
@@ -1920,6 +1924,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           .then(function (res) {
             var va = res.virtualAccount || {};
             if (!va.accountNumber) { renderPayError("Account number not ready yet."); return; }
+            if (res.feeNgn != null) billstackFee = Number(res.feeNgn);
             payState.va = va; renderPayPage(); startPayPoll(); loadAccount();
           }).catch(function (e) {
             if (e.code === "needs_phone" || e.status === 422) renderPayPhone();
@@ -1948,26 +1953,29 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       }
       function renderPayPage() {
         var va = payState.va, amt = payState.amt;
+        var total = amt + billstackFee;
         payBody('<div class="pay-card">' +
-          '<div class="pay-lbl">Transfer exactly</div><div class="pay-amt">₦' + Number(amt).toLocaleString("en-NG") + '</div>' +
-          '<p class="note">1 credit = ₦1 · you get ' + credits(amt) + '</p>' +
+          '<div class="pay-lbl">Send this amount</div><div class="pay-amt">' + fmtNgn(total) + '</div>' +
+          '<p class="note">' + credits(amt) + ' + ' + fmtNgn(billstackFee) + ' transfer fee · you get ' + credits(amt) + '</p>' +
           '<div class="pay-lbl" style="margin-top:16px">Account number</div>' +
           '<div class="pay-acct" id="payAcctNum">' + esc(va.accountNumber) + '</div>' +
           '<div class="pay-actions"><button class="btn btn-primary" id="payCopyAcct" type="button">' + COPY_ICON + ' Copy account number</button></div>' +
           '<div style="margin-top:14px">' +
           '<div class="pay-row"><span>Bank</span><b>' + esc(va.bankName || "—") + '</b></div>' +
           '<div class="pay-row"><span>Account name</span><b>' + esc(va.accountName || "—") + '</b></div>' +
-          '<div class="pay-row"><span>Amount</span><b>₦' + Number(amt).toLocaleString("en-NG") + '</b></div></div>' +
+          '<div class="pay-row"><span>Credits</span><b>' + credits(amt) + '</b></div>' +
+          '<div class="pay-row"><span>Transfer fee</span><b>' + fmtNgn(billstackFee) + '</b></div>' +
+          '<div class="pay-row"><span>Send this amount</span><b>' + fmtNgn(total) + '</b></div></div>' +
           '<div class="pay-actions"><button class="btn btn-ghost" id="payCopyAll" type="button">Copy all details</button>' +
           '<button class="btn btn-ghost" id="payCheckBtn" type="button">I\'ve sent it — check</button></div>' +
           '<p class="pay-status" id="payStatus">Waiting for your transfer… credits land automatically.</p>' +
-          '<p class="note">Send from any bank app. Keep this page open — it checks by itself.</p></div>');
+          '<p class="note">Send from any bank app. Fee is per transfer, so one bigger transfer beats many small ones. Keep this page open — it checks by itself.</p></div>');
         document.getElementById("payCopyAcct").addEventListener("click", function () {
           copyValue(String(va.accountNumber), this, "Account number copied");
         });
         document.getElementById("payCopyAll").addEventListener("click", function () {
           copyValue("Bank: " + (va.bankName || "") + "\nAccount number: " + va.accountNumber +
-            "\nAccount name: " + (va.accountName || "") + "\nAmount: ₦" + amt, this, "Details copied");
+            "\nAccount name: " + (va.accountName || "") + "\nAmount: " + fmtNgn(amt + billstackFee) + " (" + credits(amt) + " + " + fmtNgn(billstackFee) + " fee)", this, "Details copied");
         });
         document.getElementById("payCheckBtn").addEventListener("click", function () { checkPayLanded(true); });
       }

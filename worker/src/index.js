@@ -82,6 +82,12 @@ function cfg(env) {
     // phone required; if it rejects the placeholder, handler returns
     // needsPhone and site asks phone only as fallback.
     billstackDefaultPhone: String(env.BILLSTACK_DEFAULT_PHONE || '08000000000').trim(),
+    // Flat collection fee per BillStack transfer, passed to customer
+    // (Braham 2027-01-01). BillStack publishes no rate; VTU evidence
+    // (Peyflex) shows NGN53.75 flat deducted from amount sent
+    // (likely NGN50 + 7.5% VAT). Configurable: confirm in dashboard
+    // settlement and adjust BILLSTACK_FEE_KOBO if actual differs.
+    billstackFeeKobo: Math.max(0, Math.round(num(env.BILLSTACK_FEE_KOBO, 5375))),
     pocketfiSecret: String(env.POCKETFI_SECRET_KEY || '').trim(),
     pocketfiBusinessId: String(env.POCKETFI_BUSINESS_ID || '').trim(),
     pocketfiBase: (env.POCKETFI_BASE_URL || 'https://api.pocketfi.ng/api/v1').replace(/\/+$/, ''),
@@ -520,6 +526,9 @@ async function gatewayCall(ctx, name, base, secret, method, path, body) {
   return data;
 }
 const billstackConfigured = (ctx) => Boolean(ctx.c.billstackSecret);
+// Any-amount dedicated account: credit = received - flat fee. Customer
+// who wants N credits transfers N + fee (shown on payment page).
+const billstackNetKobo = (ctx, grossKobo) => grossKobo - ctx.c.billstackFeeKobo;
 const pocketfiConfigured = (ctx) => Boolean(ctx.c.pocketfiSecret && ctx.c.pocketfiBusinessId);
 function parseBillstackAccount(data) {
   const d = (data && data.data) || data || {};
@@ -589,7 +598,8 @@ async function handleBillstackAccount(ctx, req) {
   const showExisting = () => json(ctx, req, 200, { customerId: user.customerId, existing: true,
     virtualAccount: { accountNumber: existing.account_number,
       accountName: existing.account_name, bankName: existing.bank_name },
-    note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
+    feeNgn: ctx.c.billstackFeeKobo / 100,
+    note: 'Transfer credits + \u20a6' + (ctx.c.billstackFeeKobo / 100).toFixed(2) + ' fee; credits land automatically (1 credit = \u20a61).' });
   if (existing && existing.account_number) {
     // Upgrade legacy 9PSB (sender apps flag them) automatically, no form.
     const is9psb = /9psb/i.test(String(existing.bank_name || ''));
@@ -599,7 +609,8 @@ async function handleBillstackAccount(ctx, req) {
       if (va.accountNumber !== existing.account_number) {
         return json(ctx, req, 200, { customerId: user.customerId, existing: false,
           upgraded: true, virtualAccount: va,
-          note: 'New account number \u2014 use this one. Credits land automatically (1 credit = \u20a61).' });
+          feeNgn: ctx.c.billstackFeeKobo / 100,
+          note: 'New account number \u2014 use this one. Transfer credits + fee; credits land automatically.' });
       }
     } catch (e) {
       if (idn.phoneIsPlaceholder && /phone/i.test(e.message || '')) {
@@ -614,7 +625,8 @@ async function handleBillstackAccount(ctx, req) {
     const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone);
     return json(ctx, req, 201, { customerId: user.customerId, existing: false,
       virtualAccount: va,
-      note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
+      feeNgn: ctx.c.billstackFeeKobo / 100,
+    note: 'Transfer credits + \u20a6' + (ctx.c.billstackFeeKobo / 100).toFixed(2) + ' fee; credits land automatically (1 credit = \u20a61).' });
   } catch (e) {
     if (idn.phoneIsPlaceholder) {
       // Placeholder rejected (any reason): minimal fallback = phone only.
@@ -722,17 +734,26 @@ async function handleBillstackWebhook(ctx, req) {
     data.sessionId || (String(reference || '').startsWith('ZRV-BS-') ? null : reference) ||
     ('acct-' + accountNumber + '-' + amountKobo + '-' + (data.created_at || data.date || ts));
   const ledgerRef = 'ZRV-BILLSTACK-' + String(txnRef);
+  const netKobo = billstackNetKobo(ctx, amountKobo);
+  if (netKobo <= 0) {
+    await logWebhook(ctx, { outcome: 'ignored_fee_exceeds_amount', event: String(event),
+      reference: String(txnRef), merchantReference, accountNumber, amountKobo,
+      detail: 'gross=' + amountKobo + ' fee=' + ctx.c.billstackFeeKobo });
+    return json(ctx, req, 200, { received: true, credited: false,
+      reason: 'amount does not cover transfer fee' });
+  }
   const result = await creditWallet(ctx, { customerId: acct.customer_id,
-    amountKobo, reference: ledgerRef, channel: 'billstack', event: 'PAYMENT_NOTIFICATION' });
+    amountKobo: netKobo, reference: ledgerRef, channel: 'billstack', event: 'PAYMENT_NOTIFICATION' });
   await logWebhook(ctx, { outcome: result.credited ? (unsigned ? 'credited_unsigned_api_verified' : 'credited') : 'duplicate',
     event: String(event), reference: String(txnRef), merchantReference,
-    accountNumber, amountKobo });
+    accountNumber, amountKobo, detail: 'gross=' + amountKobo + ' fee=' + ctx.c.billstackFeeKobo + ' net=' + netKobo });
   if (result.credited) {
     await ctx.notify(`\u{1F4B0} Zorva wallet funded via BillStack: \u20A6${(amountKobo / 100).toLocaleString('en-NG')} ` +
       `by ${result.wallet.customer_id}. New balance \u20A6${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${txnRef}`);
   }
   return json(ctx, req, 200, { received: true, credited: result.credited,
-    duplicate: Boolean(result.duplicate) });
+    duplicate: Boolean(result.duplicate), grossKobo: amountKobo,
+    feeKobo: ctx.c.billstackFeeKobo, creditedKobo: result.credited ? netKobo : 0 });
 }
 // Fallback check ("I've sent it"): ask BillStack for the customer's
 // account (documented getVirtualAccount); if the response carries any
@@ -761,17 +782,19 @@ async function handleBillstackCheck(ctx, req) {
             .replace(/[^0-9.]/g, '')) * 100);
           const ref = t.transaction_ref || t.wiaxy_ref || t.reference || t.session_id;
           if (!ref || !Number.isInteger(amt) || amt <= 0) continue;
+          const net = billstackNetKobo(ctx, amt);
+          if (net <= 0) continue;
           const r = await creditWallet(ctx, { customerId: user.customerId,
-            amountKobo: amt, reference: 'ZRV-BILLSTACK-' + String(ref),
+            amountKobo: net, reference: 'ZRV-BILLSTACK-' + String(ref),
             channel: 'billstack', event: 'PAYMENT_NOTIFICATION_POLL' });
-          if (r.credited) creditedKobo += amt;
+          if (r.credited) creditedKobo += net;
         }
       }
       if (!lists.length) note = 'BillStack account confirmed; no transaction list in response.';
     } catch (e) { note = 'BillStack check failed: ' + e.message; }
   }
   const wallet = await getWalletRow(ctx, user.customerId);
-  return json(ctx, req, 200, { checked, creditedKobo, note,
+  return json(ctx, req, 200, { checked, creditedKobo, feeKobo: ctx.c.billstackFeeKobo, note,
     balanceKobo: wallet ? wallet.balance_kobo : 0,
     balanceNgn: wallet ? wallet.balance_kobo / 100 : 0 });
 }
@@ -2504,7 +2527,8 @@ async function route(ctx, req) {
       paystack: { configured: Boolean(ctx.c.paystackSecret) },
       kora: { configured: Boolean(ctx.c.koraSecret) },
       billstack: { configured: billstackConfigured(ctx),
-        publicKeySet: Boolean(ctx.c.billstackPublicKey) },
+        publicKeySet: Boolean(ctx.c.billstackPublicKey),
+        feeNgn: ctx.c.billstackFeeKobo / 100, minCredits: 100 },
       pocketfi: { configured: pocketfiConfigured(ctx) },
       google: { configured: Boolean(ctx.c.googleClientId && ctx.c.googleClientSecret) },
       crypto: { configured: Object.values(ctx.c.chains).some((c) => c.address),
