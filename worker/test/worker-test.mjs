@@ -85,7 +85,7 @@ async function mockFetch(url, init = {}) {
     const text = (t) => new Response(t, { status: 200, headers: { 'Content-Type': 'text/plain' } });
     if (action === 'getBalance') return text('ACCESS_BALANCE:' + (globalThis.__grizzlyBalance ?? '3.00'));
     if (action === 'getCountries') return reply([{ id: 187, eng: 'USA' }, { id: 16, eng: 'United Kingdom' }]);
-    if (action === 'getServicesList') return reply([{ code: 'wa', name: 'WhatsApp' }, { code: 'tg', name: 'Telegram' }]);
+    if (action === 'getServicesList') return reply({ status: 'success', services: [{ code: 'wa', name: 'WhatsApp' }, { code: 'tg', name: 'Telegram' }, { code: 'ig', name: 'Instagram' }] });
     if (action === 'getPrices') return reply({ [q.get('country')]: { [q.get('service')]: { cost: 0.1, count: 42 } } });
     if (action === 'getNumber') {
       if (globalThis.__vnGrizzlyFail) return text('NO_NUMBERS');
@@ -595,6 +595,7 @@ await test('virtual numbers buy/poll/code, idempotent, no double debit', async (
   const cat = await vc('GET', '/api/virtual-numbers/catalog');
   assert.equal(cat.data.configured, true);
   assert.equal(cat.data.countries[0].name, 'United Kingdom');
+  assert.deepEqual(cat.data.services.map((x) => x.code), ['ig', 'tg', 'wa']); // wrapped Grizzly shape unwrapped, no fake 'services'/'status'
   const price = await vc('GET', '/api/virtual-numbers/price?country=187&service=wa');
   assert.equal(price.data.priceCredits, 330); // $0.10 x 1500 x 2.2 = 330, floor 100
   assert.equal((await vc('POST', '/api/virtual-numbers/orders',
@@ -1031,6 +1032,38 @@ await test('billstack/pocketfi unconfigured fail closed (health false, 503s)', a
   }
 });
 
+
+await test('admin overview analytics: deposits excl refunds, profit, top, daily; auth required', async () => {
+  const db = fakeD1();
+  const aEnv = { ...env, DB: db };
+  const aApp = createHandler(aEnv, { fetchImpl: mockFetch });
+  const ac = async (path, headers = {}) => {
+    const res = await aApp.fetch(new Request('https://api.zorvahub.org' + path, { headers }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  assert.equal((await ac('/api/admin/overview')).status, 401);
+  assert.equal((await ac('/api/admin/overview', { Authorization: 'Bearer wrong' })).status, 401);
+  const now = new Date().toISOString();
+  const run = (sql, ...b) => db.prepare(sql).bind(...b).run();
+  await run("INSERT INTO users(id,email,password_hash,salt,iterations,created_at) VALUES('u1','a@test.com','h','s',1,?)", now);
+  await run("INSERT INTO wallets(customer_id,user_id,email,balance_kobo,created_at,updated_at) VALUES('c1','u1','a@test.com',50000,?,?)", now, now);
+  await run("INSERT INTO ledger(reference,customer_id,type,amount_kobo,channel,created_at) VALUES('dep1','c1','credit',100000,'billstack',?)", now);
+  await run("INSERT INTO ledger(reference,customer_id,type,amount_kobo,channel,created_at) VALUES('ref1','c1','credit',20000,'wallet',?)", now);
+  await run(`INSERT INTO orders(id,customer_id,service,service_name,link,quantity,charge_usd,price_kobo,refunded_kobo,status,created_at,updated_at)
+             VALUES('o1','c1',1,'YT Views','https://x',1000,0.24,50000,0,'Completed',?,?)`, now, now);
+  const r = await ac('/api/admin/overview?days=7', { Authorization: 'Bearer admin-token-1234567890' });
+  assert.equal(r.status, 200);
+  const a = r.data.analytics;
+  assert.equal(a.days, 7);
+  assert.equal(a.total.deposits_kobo, 100000); // refund credit excluded
+  assert.equal(a.total.sales_kobo, 50000);
+  assert.equal(a.total.profit_kobo, 50000 - Math.round(0.24 * 1500 * 100));
+  assert.equal(a.topServices[0].name, 'YT Views');
+  assert.equal(a.depChannels[0].channel, 'billstack');
+  assert.equal(a.daily.deposits.length, 1);
+  assert.equal(a.daily.sales[0].amount_kobo, 50000);
+  assert.equal(r.data.recentDeposits.length, 1);
+});
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

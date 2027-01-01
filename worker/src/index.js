@@ -2011,9 +2011,17 @@ async function vnCachePut(ctx, key, value) {
 // Normalise Grizzly's loose JSON: arrays or id-keyed objects, eng/name fields.
 function vnNormList(raw, kind) {
   let data; try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return []; }
+  // Grizzly wraps lists: {status:'success', services:[{code,name}]} /
+  // {status:'success', countries:[...]}. Unwrap before normalising, else
+  // the wrapper keys become fake entries ('services', 'status').
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const inner = data[kind] ?? data.services ?? data.countries ?? data.data ?? data.result;
+    if (inner && typeof inner === 'object') data = inner;
+  }
   const out = [];
   const push = (code, name) => {
     code = String(code ?? '').trim(); name = String(name ?? code).trim();
+    if (['status','services','countries','success','data','result'].includes(code.toLowerCase())) return;
     if (code && !VN_BLOCKED.test(name) && !VN_BLOCKED.test(code)) out.push({ code, name });
   };
   if (Array.isArray(data)) {
@@ -2109,6 +2117,11 @@ async function fivesimCancel(ctx, row) {
 async function vnCatalog(ctx) {
   let countries = await vnCacheGet(ctx, 'countries');
   let services = await vnCacheGet(ctx, 'services');
+  // Drop poisoned cache from the wrapper bug (fake 'services'/'status').
+  const sane = (l) => Array.isArray(l) && l.length > 0 &&
+    !l.some((x) => ['services','status','countries'].includes(String(x.code).toLowerCase()));
+  if (!sane(countries)) countries = null;
+  if (!sane(services)) services = null;
   if (!countries) {
     const text = await grizzlyCall(ctx, 'getCountries');
     const e = grizzlyError(text); if (e) throw e;
@@ -2483,48 +2496,139 @@ const isBalanceError = (e) => e && (e.supplierCode === 'NO_BALANCE' ||
 // Admin overview: sales, deposits, orders, balances, users (Braham 2026-12-27).
 async function handleAdminOverview(ctx, req) {
   await requireAdmin(ctx, req);
-  const one = async (sql) => (await ctx.db.prepare(sql).first()) || {};
-  const all = async (sql) => (await ctx.db.prepare(sql).all()).results || [];
+  const url = new URL(req.url);
+  const days = [7, 30, 90].includes(Number(url.searchParams.get('days')))
+    ? Number(url.searchParams.get('days')) : 30;
+  const one = async (sql, ...b) => (await ctx.db.prepare(sql).bind(...b).first()) || {};
+  const all = async (sql, ...b) => (await ctx.db.prepare(sql).bind(...b).all()).results || [];
+  // Real deposits only: ledger credits excluding wallet refunds (channel='wallet').
+  const DEP = `type='credit' AND (channel IS NULL OR channel<>'wallet')`;
+  const period = (col) => `
+    SUM(${col}>=datetime('now','start of day')) today_n,
+    COALESCE(SUM(CASE WHEN ${col}>=datetime('now','start of day') THEN AMT END),0) today_amt,
+    SUM(${col}>=datetime('now','-7 days')) d7_n,
+    COALESCE(SUM(CASE WHEN ${col}>=datetime('now','-7 days') THEN AMT END),0) d7_amt,
+    SUM(${col}>=datetime('now','-30 days')) d30_n,
+    COALESCE(SUM(CASE WHEN ${col}>=datetime('now','-30 days') THEN AMT END),0) d30_amt`;
   const [users, wallets, ledger, orders, vn, crypto, manual, tickets, merchants, suppliers] = await Promise.all([
-    one(`SELECT COUNT(*) n, SUM(created_at>=datetime('now','-1 day')) today,
-         SUM(created_at>=datetime('now','-7 days')) week FROM users`),
-    one(`SELECT COUNT(*) n, COALESCE(SUM(balance_kobo),0) balance_kobo FROM wallets`),
-    one(`SELECT COALESCE(SUM(CASE WHEN type='credit' THEN amount_kobo END),0) credits_kobo,
+    one(`SELECT COUNT(*) n, SUM(created_at>=datetime('now','start of day')) today,
+         SUM(created_at>=datetime('now','-7 days')) week,
+         SUM(created_at>=datetime('now','-30 days')) month FROM users`),
+    one(`SELECT COUNT(*) n, COALESCE(SUM(balance_kobo),0) balance_kobo,
+         SUM(balance_kobo>0) funded FROM wallets`),
+    one(`SELECT COALESCE(SUM(CASE WHEN ${DEP} THEN amount_kobo END),0) credits_kobo,
          COALESCE(SUM(CASE WHEN type='debit' THEN amount_kobo END),0) debits_kobo,
-         COALESCE(SUM(CASE WHEN type='credit' AND created_at>=datetime('now','-1 day') THEN amount_kobo END),0) credits_today_kobo,
-         COUNT(CASE WHEN type='credit' THEN 1 END) deposits FROM ledger`),
+         COALESCE(SUM(CASE WHEN ${DEP} AND created_at>=datetime('now','start of day') THEN amount_kobo END),0) credits_today_kobo,
+         COUNT(CASE WHEN ${DEP} THEN 1 END) deposits,
+         COUNT(CASE WHEN ${DEP} AND created_at>=datetime('now','start of day') THEN 1 END) today_n,
+         COALESCE(SUM(CASE WHEN ${DEP} AND created_at>=datetime('now','start of day') THEN amount_kobo END),0) today_amt,
+         COUNT(CASE WHEN ${DEP} AND created_at>=datetime('now','-7 days') THEN 1 END) d7_n,
+         COALESCE(SUM(CASE WHEN ${DEP} AND created_at>=datetime('now','-7 days') THEN amount_kobo END),0) d7_amt,
+         COUNT(CASE WHEN ${DEP} AND created_at>=datetime('now','-30 days') THEN 1 END) d30_n,
+         COALESCE(SUM(CASE WHEN ${DEP} AND created_at>=datetime('now','-30 days') THEN amount_kobo END),0) d30_amt
+         FROM ledger`),
     one(`SELECT COUNT(*) n, COALESCE(SUM(price_kobo),0) sales_kobo,
          COALESCE(SUM(refunded_kobo),0) refunded_kobo, COALESCE(SUM(charge_usd),0) cost_usd,
-         SUM(created_at>=datetime('now','-1 day')) today,
-         COALESCE(SUM(CASE WHEN created_at>=datetime('now','-1 day') THEN price_kobo END),0) sales_today_kobo FROM orders`),
+         SUM(created_at>=datetime('now','start of day')) today,
+         COALESCE(SUM(CASE WHEN created_at>=datetime('now','start of day') THEN price_kobo-refunded_kobo END),0) sales_today_kobo,
+         ${period('created_at').replaceAll('AMT', 'price_kobo-refunded_kobo')},
+         COALESCE(SUM(CASE WHEN created_at>=datetime('now','-7 days') THEN charge_usd END),0) cost7_usd,
+         COALESCE(SUM(CASE WHEN created_at>=datetime('now','-30 days') THEN charge_usd END),0) cost30_usd
+         FROM orders`),
     one(`SELECT COUNT(*) n, COALESCE(SUM(price_kobo),0) sales_kobo,
-         COALESCE(SUM(refunded_kobo),0) refunded_kobo, COALESCE(SUM(cost_usd),0) cost_usd FROM vn_orders`),
+         COALESCE(SUM(refunded_kobo),0) refunded_kobo, COALESCE(SUM(cost_usd),0) cost_usd,
+         SUM(created_at_ms>=unixepoch('now','start of day')*1000) today,
+         COALESCE(SUM(CASE WHEN created_at_ms>=unixepoch('now','-7 days')*1000 THEN price_kobo-refunded_kobo END),0) d7_amt,
+         COALESCE(SUM(CASE WHEN created_at_ms>=unixepoch('now','-30 days')*1000 THEN price_kobo-refunded_kobo END),0) d30_amt,
+         COALESCE(SUM(CASE WHEN created_at_ms>=unixepoch('now','start of day')*1000 THEN price_kobo-refunded_kobo END),0) today_amt,
+         SUM(created_at_ms>=unixepoch('now','-7 days')*1000) d7_n,
+         SUM(created_at_ms>=unixepoch('now','-30 days')*1000) d30_n,
+         COALESCE(SUM(CASE WHEN created_at_ms>=unixepoch('now','-7 days')*1000 THEN cost_usd END),0) cost7_usd,
+         COALESCE(SUM(CASE WHEN created_at_ms>=unixepoch('now','-30 days')*1000 THEN cost_usd END),0) cost30_usd
+         FROM vn_orders`),
     one(`SELECT COUNT(CASE WHEN status='paid' AND merchant_id IS NULL THEN 1 END) paid,
          COALESCE(SUM(CASE WHEN status='paid' AND merchant_id IS NULL THEN amount_milli_usd END),0) paid_milli_usd,
          COUNT(CASE WHEN status='paid' AND merchant_id IS NOT NULL THEN 1 END) merchant_paid,
-         COALESCE(SUM(CASE WHEN status='paid' AND merchant_id IS NOT NULL THEN fee_milli_usd END),0) merchant_fees_milli_usd
+         COALESCE(SUM(CASE WHEN status='paid' AND merchant_id IS NOT NULL THEN amount_milli_usd END),0) merchant_gross_milli_usd,
+         COALESCE(SUM(CASE WHEN status='paid' AND merchant_id IS NOT NULL THEN fee_milli_usd END),0) merchant_fees_milli_usd,
+         COUNT(CASE WHEN status='pending' THEN 1 END) pending
          FROM crypto_invoices`),
     one(`SELECT COUNT(*) n, SUM(status='received') pending FROM manual_requests`),
     one(`SELECT COUNT(*) n, SUM(status='open') open FROM support_tickets`),
-    one(`SELECT COUNT(*) n, SUM(status='pending') pending, SUM(status='approved') approved FROM zpay_merchants`),
+    one(`SELECT COUNT(*) n, SUM(status='pending') pending, SUM(status='active') approved FROM zpay_merchants`),
     all(`SELECT supplier,balance,currency,low,updated_at FROM supplier_balance_state WHERE supplier NOT LIKE '\\_%' ESCAPE '\\'`),
   ]);
-  const [recentOrders, recentDeposits, recentUsers, recentVn, recentManual] = await Promise.all([
-    all(`SELECT o.id,o.service_name,o.quantity,o.price_kobo,o.status,o.created_at,w.email
-         FROM orders o LEFT JOIN wallets w ON w.customer_id=o.customer_id ORDER BY o.created_at DESC LIMIT 20`),
+  const since = `datetime('now','-${days} days')`;
+  const [recentOrders, recentDeposits, recentUsers, recentVn, recentManual,
+         topServices, topVn, depChannels, orderStatuses, vnStatuses,
+         dailyDep, dailySales, dailyVn, dailyUsers, recentTickets, pendingMerchants] = await Promise.all([
+    all(`SELECT o.id,o.service_name,o.quantity,o.price_kobo,o.refunded_kobo,o.charge_usd,o.status,o.created_at,w.email
+         FROM orders o LEFT JOIN wallets w ON w.customer_id=o.customer_id ORDER BY o.created_at DESC LIMIT 25`),
     all(`SELECT l.reference,l.amount_kobo,l.channel,l.created_at,w.email FROM ledger l
-         LEFT JOIN wallets w ON w.customer_id=l.customer_id WHERE l.type='credit'
-         ORDER BY l.created_at DESC LIMIT 20`),
+         LEFT JOIN wallets w ON w.customer_id=l.customer_id WHERE l.${DEP}
+         ORDER BY l.created_at DESC LIMIT 25`),
     all(`SELECT u.email,u.created_at,COALESCE(w.balance_kobo,0) balance_kobo FROM users u
-         LEFT JOIN wallets w ON w.user_id=u.id ORDER BY u.created_at DESC LIMIT 20`),
-    all(`SELECT id,country_name,service_name,price_kobo,status,created_at FROM vn_orders
-         ORDER BY created_at_ms DESC LIMIT 10`),
+         LEFT JOIN wallets w ON w.user_id=u.id ORDER BY u.created_at DESC LIMIT 25`),
+    all(`SELECT id,country_name,service_name,price_kobo,refunded_kobo,cost_usd,status,datetime(created_at_ms/1000,'unixepoch') AS created_at FROM vn_orders
+         ORDER BY created_at_ms DESC LIMIT 15`),
     all(`SELECT id,type,channel,target,contact,status,created_at FROM manual_requests
+         ORDER BY created_at DESC LIMIT 15`),
+    all(`SELECT COALESCE(service_name,'Service '||service) name, COUNT(*) n,
+         COALESCE(SUM(quantity),0) qty, COALESCE(SUM(price_kobo-refunded_kobo),0) sales_kobo,
+         COALESCE(SUM(charge_usd),0) cost_usd FROM orders
+         WHERE created_at>=${since} GROUP BY service_name,service ORDER BY sales_kobo DESC LIMIT 10`),
+    all(`SELECT COALESCE(service_name,service) name, COALESCE(country_name,country) country, COUNT(*) n,
+         COALESCE(SUM(price_kobo-refunded_kobo),0) sales_kobo, COALESCE(SUM(cost_usd),0) cost_usd
+         FROM vn_orders WHERE created_at_ms>=unixepoch('now','-${days} days')*1000
+         GROUP BY service_name,service,country_name,country ORDER BY sales_kobo DESC LIMIT 10`),
+    all(`SELECT COALESCE(channel,'unknown') channel, COUNT(*) n, COALESCE(SUM(amount_kobo),0) amount_kobo
+         FROM ledger WHERE ${DEP} GROUP BY channel ORDER BY amount_kobo DESC`),
+    all(`SELECT status, COUNT(*) n FROM orders GROUP BY status ORDER BY n DESC`),
+    all(`SELECT status, COUNT(*) n FROM vn_orders GROUP BY status ORDER BY n DESC`),
+    all(`SELECT date(created_at) day, COUNT(*) n, COALESCE(SUM(amount_kobo),0) amount_kobo
+         FROM ledger WHERE ${DEP} AND created_at>=${since} GROUP BY day ORDER BY day`),
+    all(`SELECT date(created_at) day, COUNT(*) n,
+         COALESCE(SUM(price_kobo-refunded_kobo),0) amount_kobo, COALESCE(SUM(charge_usd),0) cost_usd
+         FROM orders WHERE created_at>=${since} GROUP BY day ORDER BY day`),
+    all(`SELECT date(created_at_ms/1000,'unixepoch') day, COUNT(*) n,
+         COALESCE(SUM(price_kobo-refunded_kobo),0) amount_kobo, COALESCE(SUM(cost_usd),0) cost_usd
+         FROM vn_orders WHERE created_at_ms>=unixepoch('now','-${days} days')*1000 GROUP BY day ORDER BY day`),
+    all(`SELECT date(created_at) day, COUNT(*) n FROM users
+         WHERE created_at>=${since} GROUP BY day ORDER BY day`),
+    all(`SELECT id,name,email,category,priority,status,created_at FROM support_tickets
          ORDER BY created_at DESC LIMIT 10`),
+    all(`SELECT id,business_name,email,status,created_at FROM zpay_merchants
+         WHERE status='pending' ORDER BY created_at DESC LIMIT 10`),
   ]);
-  return json(ctx, req, 200, { ok: true, at: nowIso(),
+  // Profit estimate: net sales (credits = NGN) minus supplier cost in USD
+  // converted at the panel rate. Deposits are liabilities, not profit.
+  const rate = ctx.c.usdNgnRate;
+  const profit = (salesKobo, costUsd) => Math.round(salesKobo - (costUsd || 0) * rate * 100);
+  const netSales = (o, v) => (o.sales_kobo - o.refunded_kobo) + (v.sales_kobo - v.refunded_kobo);
+  const analytics = {
+    days, usdNgnRate: rate,
+    total: { deposits_kobo: ledger.credits_kobo, deposits_n: ledger.deposits,
+      sales_kobo: netSales(orders, vn), orders_n: orders.n + vn.n,
+      cost_usd: (orders.cost_usd || 0) + (vn.cost_usd || 0),
+      profit_kobo: profit(netSales(orders, vn), (orders.cost_usd || 0) + (vn.cost_usd || 0)),
+      users_n: users.n, wallet_balance_kobo: wallets.balance_kobo },
+    today: { deposits_kobo: ledger.today_amt, sales_kobo: orders.today_amt + vn.today_amt,
+      orders_n: (orders.today_n || 0) + (vn.today_n || 0), users_n: users.today || 0 },
+    d7: { deposits_kobo: ledger.d7_amt, sales_kobo: orders.d7_amt + vn.d7_amt,
+      orders_n: (orders.d7_n || 0) + (vn.d7_n || 0),
+      cost_usd: (orders.cost7_usd || 0) + (vn.cost7_usd || 0),
+      profit_kobo: profit(orders.d7_amt + vn.d7_amt, (orders.cost7_usd || 0) + (vn.cost7_usd || 0)) },
+    d30: { deposits_kobo: ledger.d30_amt, sales_kobo: orders.d30_amt + vn.d30_amt,
+      orders_n: (orders.d30_n || 0) + (vn.d30_n || 0),
+      cost_usd: (orders.cost30_usd || 0) + (vn.cost30_usd || 0),
+      profit_kobo: profit(orders.d30_amt + vn.d30_amt, (orders.cost30_usd || 0) + (vn.cost30_usd || 0)) },
+    topServices, topVn, depChannels, orderStatuses, vnStatuses,
+    daily: { deposits: dailyDep, sales: dailySales, vn: dailyVn, users: dailyUsers },
+  };
+  return json(ctx, req, 200, { ok: true, at: nowIso(), analytics,
     users, wallets, ledger, orders, virtualNumbers: vn, crypto, manual, tickets, merchants,
-    supplierBalances: suppliers, recentOrders, recentDeposits, recentUsers, recentVn, recentManual });
+    supplierBalances: suppliers, recentOrders, recentDeposits, recentUsers, recentVn, recentManual,
+    recentTickets, pendingMerchants });
 }
 
 async function route(ctx, req) {
