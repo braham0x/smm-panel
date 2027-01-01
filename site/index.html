@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" type="image/png" href="/zorva-logo.png" />
     <link rel="apple-touch-icon" href="/zorva-logo.png" />
     <title>Zorva — SMM Panel</title>
@@ -463,19 +464,19 @@
 
       /* ===== Zorva redesign: navy / cyan, light + dark ===== */
       :root{
-        --bg:#F4F7FB;--surface:#FFFFFF;--surface-2:#EAF0F7;--ink:#071426;--ink-2:#42566B;--ink-3:#6B7E94;
+        --bg:#F4F7FB;--surface:#FFFFFF;--surface-2:#EAF0F7;--ink:#071426;--ink-2:#42566B;--ink-3:#4E6478;
         --line:#D7E1ED;--accent:#067A99;--accent-strong:#055E76;--accent-soft:#E0F4FA;--accent-ink:#FFFFFF;
         --cyan:#16C8E8;--success:#0E7A5F;--warn-bg:#FFF4DE;--warn-ink:#7A5510;--warn-line:#ECD9AC;
         --danger:#B3372E;--shadow:0 1px 2px rgba(7,20,38,.06);--radius:12px;color-scheme:light;
       }
       @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
-        --bg:#071426;--surface:#0B1F36;--surface-2:#102A47;--ink:#F4F7FB;--ink-2:#AAB8C8;--ink-3:#7E93AB;
+        --bg:#071426;--surface:#0B1F36;--surface-2:#102A47;--ink:#F4F7FB;--ink-2:#AAB8C8;--ink-3:#9DB2C7;
         --line:#1D3A5C;--accent:#16C8E8;--accent-strong:#3BD4F2;--accent-soft:#0C3049;--accent-ink:#04121F;
         --success:#20C997;--warn-bg:#2C2410;--warn-ink:#E5C26B;--warn-line:#4A3D1A;--danger:#E06A5F;
         --shadow:none;color-scheme:dark;
       }}
       :root[data-theme="dark"]{
-        --bg:#071426;--surface:#0B1F36;--surface-2:#102A47;--ink:#F4F7FB;--ink-2:#AAB8C8;--ink-3:#7E93AB;
+        --bg:#071426;--surface:#0B1F36;--surface-2:#102A47;--ink:#F4F7FB;--ink-2:#AAB8C8;--ink-3:#9DB2C7;
         --line:#1D3A5C;--accent:#16C8E8;--accent-strong:#3BD4F2;--accent-soft:#0C3049;--accent-ink:#04121F;
         --success:#20C997;--warn-bg:#2C2410;--warn-ink:#E5C26B;--warn-line:#4A3D1A;--danger:#E06A5F;
         --shadow:none;color-scheme:dark;
@@ -520,6 +521,7 @@
         .account-nav a{padding:8px 7px}
       }
     
+      .check-row{display:flex;gap:10px;align-items:flex-start;margin:16px 0 2px;font-weight:600;font-size:.92rem;color:var(--ink-2);cursor:pointer}.check-row input{width:20px;height:20px;flex:none;margin-top:1px;accent-color:var(--accent)}
       .google-btn{width:100%;margin-top:14px;background:var(--surface);color:var(--ink);border-color:var(--line)}
       .google-btn:hover{border-color:var(--ink-3)}
       .or-row{display:flex;align-items:center;gap:12px;color:var(--ink-3);font-size:.85rem;font-weight:700;margin:16px 0 2px}
@@ -536,7 +538,8 @@
       .grow-chip{display:flex;align-items:center;justify-content:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:12px 10px;font-weight:700;color:var(--ink);text-decoration:none;min-height:48px}
       .grow-chip:hover{border-color:var(--accent);color:var(--accent)}
       .grow-chip .dot{width:9px;height:9px;border-radius:50%;flex:none}
-      .home-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+      .home-steps{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+      @media (max-width:900px){.home-steps{grid-template-columns:repeat(2,1fr)}}
       .everything{display:grid;grid-template-columns:1fr 1fr;gap:10px;list-style:none;margin:0;padding:0}
       .everything a{display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;font-weight:700;color:var(--ink);text-decoration:none;min-height:60px}
       .everything a:hover{border-color:var(--accent);color:var(--accent)}
@@ -549,8 +552,9 @@
 
 
       /* ===== services: platform panels -> sub-types -> list ===== */
-      #services{scroll-margin-top:120px}
-      @media (max-width:560px){#services{scroll-margin-top:252px}}
+      html{scroll-padding-top:84px}
+      #services{scroll-margin-top:84px}
+      @media (max-width:560px){html{scroll-padding-top:118px}#services{scroll-margin-top:118px}.topbar-in{gap:4px;min-height:48px;padding-top:4px;padding-bottom:4px}.brand{font-size:1.05rem;margin-right:2px}.brand .logo{height:30px;width:30px}.topbar nav a{padding:6px 7px;font-size:.85rem;min-height:34px}.cart-btn{padding:6px 12px;min-height:36px;font-size:.86rem}.theme-btn{width:36px;height:36px}.sidebar{top:118px}}
       .crumb{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 14px;font-weight:700;font-size:.92rem}
       .crumb button{font:inherit;font-weight:700;cursor:pointer;background:none;border:0;color:var(--accent);padding:6px 8px;min-height:36px;border-radius:8px}
       .crumb button:hover{background:var(--accent-soft)}
@@ -619,9 +623,10 @@
       <section class="home-sec" id="how" aria-labelledby="howHead">
         <h2 id="howHead">How it works</h2>
         <div class="home-steps">
-          <div class="step-card"><div class="n">1</div><h3>Choose a service</h3><p>Find the service you need.</p></div>
-          <div class="step-card"><div class="n">2</div><h3>Place your order</h3><p>Enter your link and quantity.</p></div>
-          <div class="step-card"><div class="n">3</div><h3>Track your order</h3><p>Follow its progress from your dashboard.</p></div>
+          <div class="step-card"><div class="n">1</div><h3>Register</h3><p>Create your account.</p></div>
+          <div class="step-card"><div class="n">2</div><h3>Add funds</h3><p>Bank transfer or USDT. Your balance is in credits.</p></div>
+          <div class="step-card"><div class="n">3</div><h3>Place order</h3><p>Pick a service, quantity and link.</p></div>
+          <div class="step-card"><div class="n">4</div><h3>Track</h3><p>Follow delivery in My Orders.</p></div>
         </div>
       </section>
       <section class="home-sec" aria-labelledby="allHead">
@@ -824,7 +829,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         <div class="sec-head"><div><h2>How it works</h2></div></div>
         <div class="steps">
           <div class="step-card"><div class="n">1</div><h3>Register</h3><p>Create your account.</p></div>
-          <div class="step-card"><div class="n">2</div><h3>Add funds</h3><p>Card, bank transfer or USDT. Your balance is in credits.</p></div>
+          <div class="step-card"><div class="n">2</div><h3>Add funds</h3><p>Bank transfer or USDT. Your balance is in credits.</p></div>
           <div class="step-card"><div class="n">3</div><h3>Place order</h3><p>Pick a service, quantity and link.</p></div>
           <div class="step-card"><div class="n">4</div><h3>Track</h3><p>Follow delivery in My Orders.</p></div>
         </div>
@@ -835,7 +840,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         <div class="faq">
           <details class="faq-item"><summary>Do you need my password?</summary><div class="a">Never. Orders use your public username or link.</div></details>
           <details class="faq-item"><summary>How do I order?</summary><div class="a">Register, add funds, pick a service and place your order.</div></details>
-          <details class="faq-item"><summary>How do I pay?</summary><div class="a">Card, bank transfer or USDT (ZPay). Your balance is in credits; orders deduct credits.</div></details>
+          <details class="faq-item"><summary>How do I pay?</summary><div class="a">Bank transfer or USDT (ZPay). Your balance is in credits; orders deduct credits.</div></details>
           <details class="faq-item"><summary>How fast is delivery?</summary><div class="a">Start time, speed, minimum and maximum are shown on each service.</div></details>
           <details class="faq-item"><summary>Refill, cancel, drip-feed?</summary><div class="a">Refill tops up drops free inside the refill window. Cancel refunds undelivered quantity in credits. Drip-feed spreads delivery over days. Each service shows what it supports.</div></details>
           <details class="faq-item"><summary>Accounts, virtual numbers, proxies, eSIM &amp; Telegram subscribers?</summary><div class="a">Accounts &amp; Pages, Proxies and eSIM: coming soon, not available to order yet. eSIM is travel data only — no phone number or SMS codes. Virtual Numbers: pick country + website, pay credits, SMS code shows on the page; automatic credit refund if no code in 20 minutes. Telegram subscribers: send a request on the Services page; we confirm price before payment.</div></details>
@@ -931,6 +936,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         <input class="f-input" id="loginPassword" type="password" autocomplete="current-password" required minlength="8" placeholder="Password" />
         <button class="btn btn-primary place-btn" id="loginBtn" type="submit">Login</button>
       </form>
+      <p class="note">Forgot password? Email <a href="mailto:support@zorvahub.org">support@zorvahub.org</a> from your account email and we will help you recover it.</p>
       <p class="note">No account? <a href="#register">Register</a></p>
     </div></section></div>
 
@@ -943,6 +949,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         <input class="f-input" id="registerEmail" type="email" autocomplete="email" required placeholder="you@example.com" />
         <label class="f-label" for="registerPassword">Password</label>
         <input class="f-input" id="registerPassword" type="password" autocomplete="new-password" required minlength="8" placeholder="Min. 8 characters" />
+        <label class="f-label" for="registerConfirm">Confirm password</label>
+        <input class="f-input" id="registerConfirm" type="password" autocomplete="new-password" required minlength="8" placeholder="Repeat password" />
+        <label class="check-row"><input type="checkbox" id="registerTerms" required /> <span>I agree to the <a href="#terms">Terms</a> and <a href="#privacy">Privacy Policy</a>.</span></label>
         <button class="btn btn-primary place-btn" id="registerBtn" type="submit">Create account</button>
       </form>
       <p class="note">Have an account? <a href="#login">Login</a></p>
@@ -1081,7 +1090,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           <a href="mailto:support@zorvahub.org">Contact</a>
         </nav>
       </div>
-      <div class="wrap" style="margin-top:14px">© 2026 Zorva.</div>
+      <div class="wrap" style="margin-top:14px">© <span id="yearNow">2027</span> Zorva.</div>
     </footer>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1089,6 +1098,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         <script>
       "use strict";
 
+      document.getElementById("yearNow").textContent = new Date().getFullYear();
       window.SMM_API_BASE = 'https://api.zorvahub.org';
 
       var API_BASE = String(window.SMM_API_BASE || "").replace(/\/+$/, "");
@@ -1241,6 +1251,8 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           : '<p class="note" style="margin-top:0"><a href="#login">Login</a> or <a href="#register">register</a>.</p>';
         var lb = document.getElementById("logoutBtn");
         if (lb) lb.hidden = !currentUser;
+        var ll = document.getElementById("logoutLink");
+        if (ll) ll.hidden = !currentUser;
         var nl = document.getElementById("navLogin"), nr = document.getElementById("navRegister");
         if (nl) nl.hidden = !!currentUser;
         if (nr) nr.hidden = !!currentUser;
@@ -1277,6 +1289,10 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function authSubmit(kind) {
         var email = document.getElementById(kind + "Email").value.trim();
         var password = document.getElementById(kind + "Password").value;
+        if (kind === "register") {
+          if (password !== document.getElementById("registerConfirm").value) { toast("Passwords do not match"); return; }
+          if (!document.getElementById("registerTerms").checked) { toast("Accept the Terms to continue"); return; }
+        }
         var btn = document.getElementById(kind + "Btn");
         btn.disabled = true;
         apiFetch("/api/auth/" + kind, { method: "POST", body: JSON.stringify({ email: email, password: password }) })
@@ -1373,10 +1389,16 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         return !re || re.test(((svc.desc || "") + " " + svc.name).toLowerCase());
       }
       var listSeq = 0;
+      var listPaging = null; // {paramsList, keep, offsets:[], totals:[], loading}
       function fetchList(paramsList, keep) {
         // paramsList: one or more query strings (aliases merged, deduped).
+        // API caps each response at 200; Load more fetches the next page
+        // (offset) per query and appends, so big catalogues fully load.
         var seq = ++listSeq;
         listServices = [];
+        listPaging = { paramsList: paramsList, keep: keep,
+          offsets: paramsList.map(function () { return 0; }),
+          totals: paramsList.map(function () { return null; }), loading: false };
         var grid = document.getElementById("serviceGrid");
         grid.innerHTML = '<div class="empty" style="grid-column:1/-1">Loading services…</div>';
         syncShowMore(0);
@@ -1385,27 +1407,48 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           renderServices();
           return;
         }
-        Promise.all(paramsList.map(function (qs) {
-          return apiFetch("/api/services?" + qs).then(function (data) {
-            return data && Array.isArray(data.services) ? data.services : [];
+        fetchListPage(seq, false);
+      }
+      function listHasMorePages() {
+        if (!listPaging) return false;
+        return listPaging.totals.some(function (t, i) {
+          return t == null || listPaging.offsets[i] < t;
+        });
+      }
+      function fetchListPage(seq, append) {
+        var pg = listPaging;
+        if (!pg || pg.loading) return Promise.resolve();
+        pg.loading = true;
+        return Promise.all(pg.paramsList.map(function (qs, i) {
+          if (pg.totals[i] != null && pg.offsets[i] >= pg.totals[i]) return Promise.resolve([]);
+          return apiFetch("/api/services?" + qs + "&offset=" + pg.offsets[i]).then(function (data) {
+            var rows = data && Array.isArray(data.services) ? data.services : [];
+            pg.totals[i] = data && typeof data.total === "number" ? data.total : pg.offsets[i] + rows.length;
+            pg.offsets[i] += rows.length;
+            return rows;
           });
         })).then(function (batches) {
+          pg.loading = false;
           if (seq !== listSeq) return;
-          var seen = {}, out = [];
+          var seen = {}, out = append ? listServices.slice() : [];
+          out.forEach(function (svc) { seen[svc.id] = true; });
           batches.forEach(function (batch) {
             batch.map(mapApiService).forEach(function (svc) {
-              if (isNaN(svc.id) || svc.max <= 0 || seen[svc.id] || !keep(svc)) return;
+              if (isNaN(svc.id) || svc.max <= 0 || seen[svc.id] || !pg.keep(svc)) return;
               seen[svc.id] = true; out.push(svc);
             });
           });
           listServices = out;
           renderServices();
         }).catch(function () {
+          pg.loading = false;
           if (seq !== listSeq) return;
+          if (append) { toast("Couldn't load more. Try again."); syncShowMore(listServices.length); return; }
           listServices = [];
+          var grid = document.getElementById("serviceGrid");
           grid.innerHTML = '<div class="empty" style="grid-column:1/-1">Couldn\'t load services.<br /><button type="button" class="btn btn-ghost" id="retryServices" style="margin-top:10px">Retry</button></div>';
           var retry = document.getElementById("retryServices");
-          if (retry) retry.addEventListener("click", function () { fetchList(paramsList, keep); });
+          if (retry) retry.addEventListener("click", function () { fetchList(pg.paramsList, pg.keep); });
           syncShowMore(0);
         });
       }
@@ -1654,8 +1697,12 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function syncShowMore(totalCount) {
         var sm = document.getElementById("showMoreBtn");
         if (!sm) return;
-        sm.hidden = totalCount <= visibleCount;
-        sm.textContent = "Show more (" + Math.max(totalCount - visibleCount, 0) + ")";
+        var more = totalCount > visibleCount || listHasMorePages();
+        sm.hidden = !more;
+        sm.disabled = !!(listPaging && listPaging.loading);
+        sm.textContent = listPaging && listPaging.loading ? "Loading…"
+          : totalCount > visibleCount ? "Show more (" + (totalCount - visibleCount) + ")"
+          : "Load more services";
       }
 
       var searchEl = document.getElementById("serviceSearch");
@@ -1671,7 +1718,13 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       if (sortEl) sortEl.addEventListener("change", function () { sortMode = sortEl.value; visibleCount = 24; renderServices(); });
 
       var showMoreEl = document.getElementById("showMoreBtn");
-      if (showMoreEl) showMoreEl.addEventListener("click", function () { visibleCount += 24; renderServices(); });
+      if (showMoreEl) showMoreEl.addEventListener("click", function () {
+        visibleCount += 24;
+        if (visibleCount > listServices.length && listHasMorePages()) {
+          syncShowMore(listServices.length);
+          fetchListPage(listSeq, true);
+        } else renderServices();
+      });
 
       /* ---------- popular services (home) ---------- */
       (function () {
@@ -2233,10 +2286,27 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           return a.name.localeCompare(b.name);
         });
       }
+      var VN_NAME_FIXES = { "ANY_COUNTRY": "Any country", "Argentinas": "Argentina", "Nambia": "Namibia",
+        "USA": "United States (USA)", "UK": "United Kingdom (UK)", "Viet Nam": "Vietnam",
+        "Korea, South": "South Korea", "Korea, North": "North Korea", "Russian Federation": "Russia",
+        "Iran, Islamic Republic of": "Iran", "Syrian Arab Republic": "Syria", "Lao People's Democratic Republic": "Laos",
+        "Bolivia, Plurinational State of": "Bolivia", "Venezuela, Bolivarian Republic of": "Venezuela",
+        "Moldova, Republic of": "Moldova", "Tanzania, United Republic of": "Tanzania",
+        "Congo, The Democratic Republic of the": "DR Congo", "Congo": "Congo Republic",
+        "Micronesia, Federated States of": "Micronesia", "Palestine, State of": "Palestine",
+        "Brunei Darussalam": "Brunei", "Cabo Verde": "Cape Verde", "Swaziland": "Eswatini",
+        "Macedonia": "North Macedonia", "Czech Republic": "Czechia", "East Timor": "Timor-Leste" };
+      function vnDisplayName(name) {
+        name = String(name || "").trim();
+        if (VN_NAME_FIXES[name]) return VN_NAME_FIXES[name];
+        if (/^[A-Z_ ]+$/.test(name) && name.length > 3)
+          return name.toLowerCase().replace(/_/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+        return name.replace(/_/g, " ");
+      }
       function vnFillSelect(id, list, placeholder) {
         document.getElementById(id).innerHTML = '<option value="">' + esc(placeholder) + "</option>" +
           list.map(function (x) {
-            return '<option value="' + esc(String(x.code)) + '">' + esc(x.name) + "</option>";
+            return '<option value="' + esc(String(x.code)) + '">' + esc(vnDisplayName(x.name)) + "</option>";
           }).join("");
       }
       function vnLoadCatalog() {
@@ -2417,7 +2487,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           "Estimated price: " + tgPrice(target) + " (launch price, normally " + (target * 300).toLocaleString("en-US") + " credits)"];
         if (current) lines.push("Current subscribers: " + current);
         if (notes) lines.push("Channel topic: " + notes);
-        lines.push("Contact: " + contact, "Fulfilment: manual, via TikTok ads");
+        lines.push("Contact: " + contact);
         document.getElementById("tgSummary").value = lines.join("\n");
         sessionOrders[ref] = { total: 0, items: 1, status: "Request received", type: "Telegram subscribers", detail: channel + " · target " + fmtQty(target), manual: true, telegram: true, target: target };
         document.getElementById("tgSummaryBox").classList.add("show");
@@ -2586,6 +2656,11 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           if (ALIASES.hasOwnProperty(hash)) hash = ALIASES[hash];
           var parts = hash.split("/");
           var view = VIEWS.indexOf(parts[0]) >= 0 ? parts[0] : "home";
+          if (view === "dashboard") {
+            var tok = null;
+            try { tok = localStorage.getItem("zorva_session_token"); } catch (e) {}
+            if (!tok) { location.hash = "#login"; return; }
+          }
           var dash = view === "dashboard" ? (parts[1] || "overview") : null;
           if (view === "services" && window.__openServiceRoute) {
             var dec = function (v) { try { return v ? decodeURIComponent(v) : null; } catch (e) { return v || null; } };

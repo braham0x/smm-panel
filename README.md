@@ -66,8 +66,11 @@ node server.js                       # PORT env, default 4000
 bash test/run-tests.sh
 ```
 
-Site: deploy `site/index.html` to Cloudflare Pages project `zorva`
-(custom domains zorvahub.org, www.zorvahub.org).
+Site: deploy `site/` to Cloudflare Pages project `zorva`
+(custom domains zorvahub.org, www.zorvahub.org). IMPORTANT: `_headers`
+and `_redirects` must be sent as filename multipart fields on the
+deployment request, NOT as manifest assets, or security headers and
+clean-URL redirects silently stop applying (verified 2027-01-01).
 
 ## Env vars (names only — values never in repo/chat)
 
