@@ -8,15 +8,20 @@
 // Plain vars: see wrangler.toml. Storage: D1 binding `DB`.
 
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+// RPC endpoints verified live 2027-01-01 (ZPay audit): BSC dataseed nodes
+// reject eth_getLogs ("limit exceeded") at any range and polygon-rpc.com
+// returns 401 (tenant disabled) — with those, chain_state cursor never
+// advanced and no EVM payment could ever be detected. PublicNode serves
+// getLogs; dRPC free plan caps ranges at 100 blocks, hence chunkBlocks=100.
 const CHAINS = {
   bep20: { key: 'bep20', label: 'BEP-20 (BSC)', type: 'evm',
     contract: '0x55d398326f99059fF775485246999027B3197955', decimals: 18,
-    confirmations: 15, lookbackBlocks: 1200, chunkBlocks: 500,
-    rpcUrls: ['https://bsc-dataseed.binance.org', 'https://bsc-dataseed1.defibit.io', 'https://bsc-dataseed.ninicoin.io'] },
+    confirmations: 15, lookbackBlocks: 4800, chunkBlocks: 100,
+    rpcUrls: ['https://bsc-rpc.publicnode.com', 'https://bsc.drpc.org', 'https://bsc-dataseed.binance.org'] },
   polygon: { key: 'polygon', label: 'Polygon', type: 'evm',
     contract: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6,
-    confirmations: 64, lookbackBlocks: 3600, chunkBlocks: 500,
-    rpcUrls: ['https://polygon-rpc.com', 'https://polygon.drpc.org', 'https://1rpc.io/matic'] },
+    confirmations: 64, lookbackBlocks: 3600, chunkBlocks: 100,
+    rpcUrls: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org', 'https://1rpc.io/matic'] },
   solana: { key: 'solana', label: 'Solana', type: 'solana',
     contract: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', decimals: 6,
     confirmations: 32, lookbackBlocks: 0, chunkBlocks: 0,
@@ -931,14 +936,20 @@ async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNg
     .bind(chainKey, t - 24 * 3600 * 1000).all()).results || [];
   const reserved = new Set(reservedRows.map((r) => r.amount_milli_usd));
   const baseMilli = Math.round(baseUsd * 1000);
+  // Unique-amount suffix identifies the payer. Keep it tiny (1-99 milli,
+  // max $0.099) — the old 1-999 range made a $1 invoice ask up to $1.999.
+  // Wider range only as overflow if all small suffixes are reserved.
   let suffix = null;
   for (let i = 0; i < 200 && suffix === null; i++) {
-    const s = 1 + (crypto.getRandomValues(new Uint16Array(1))[0] % 999);
+    const s = 1 + (crypto.getRandomValues(new Uint16Array(1))[0] % 99);
     if (!reserved.has(baseMilli + s)) suffix = s;
   }
   if (suffix === null) for (let s = 1; s <= 999; s++) if (!reserved.has(baseMilli + s)) { suffix = s; break; }
   if (suffix === null) throw err(429, 'Too many pending invoices for this amount; try again shortly.');
   const amountMilli = baseMilli + suffix;
+  // Credit for the exact amount sent, suffix included, so the customer
+  // never loses the identification cents.
+  if (!merchantId) creditKobo = Math.round(amountMilli * ctx.c.usdNgnRate * 100 / 1000);
   const id = 'ZRV-CRYPTO-' + randHex(6).toUpperCase();
   const expires = t + ctx.c.invoiceExpiryMin * 60000;
   await ctx.db.prepare(`INSERT INTO crypto_invoices(id,customer_id,email,chain,base_usd,amount_milli_usd,
@@ -992,7 +1003,17 @@ async function matchTransfer(ctx, chain, t) {
     `SELECT * FROM crypto_invoices WHERE chain=? AND status!='paid' AND tx_hash IS NULL
      AND amount_raw=? AND created_at_ms>? ORDER BY created_at_ms LIMIT 1`)
     .bind(chain.key, t.valueRaw, ctx.now() - 24 * 3600 * 1000).first();
-  if (!inv) return false;
+  if (!inv) {
+    // Wrong amount / no invoice / double-pay: money arrived but cannot
+    // auto-credit. Alert Braham (dust threshold) so it can be credited
+    // manually instead of sitting invisible.
+    try {
+      const milli = Number(BigInt(t.valueRaw) / (10n ** BigInt(chain.decimals - 3)));
+      if (milli >= 500) await ctx.notify(`⚠️ Zorva unmatched USDT (${chain.label}): ${formatUsdt(milli)} USDT ` +
+        `received, no open invoice for that exact amount — manual credit needed. Tx ${t.txHash}`);
+    } catch { /* alert best-effort */ }
+    return false;
+  }
   const upd = await ctx.db.prepare(
     `UPDATE crypto_invoices SET tx_hash=?, tx_log_index=?, tx_block=?, from_address=?,
      paid_late=CASE WHEN status='expired' THEN 1 ELSE paid_late END, status='detected'
@@ -1026,10 +1047,25 @@ async function creditInvoice(ctx, chain, inv) {
   }
   return true;
 }
+// An invoice can still be paid (incl. late, 24h match window) or is
+// awaiting confirmations. With none active there is nothing to detect:
+// jump the cursor to the tip instead of hammering public RPCs every
+// minute (rate limits were part of why scanning never worked).
+async function hasActiveInvoice(ctx, chainKey) {
+  const row = await ctx.db.prepare(
+    `SELECT COUNT(*) AS n FROM crypto_invoices WHERE chain=? AND (
+       status='detected' OR (status!='paid' AND tx_hash IS NULL AND created_at_ms>?))`)
+    .bind(chainKey, ctx.now() - 24 * 3600 * 1000).first();
+  return row && row.n > 0;
+}
 async function pollEvm(ctx, chain) {
   const cs = await chainState(ctx, chain.key);
   const latest = Number(BigInt(await rpc(ctx, chain, 'eth_blockNumber', [])));
   let last = cs.last_scanned_block;
+  if (!(await hasActiveInvoice(ctx, chain.key))) {
+    await ctx.db.prepare('UPDATE chain_state SET last_scanned_block=? WHERE chain=?').bind(latest, chain.key).run();
+    return { latest, lastScannedBlock: latest, detected: 0, credited: 0, skipped: 'no active invoices' };
+  }
   if (last === null || last === undefined || last > latest) last = Math.max(0, latest - chain.lookbackBlocks);
   let detected = 0, chunks = 0;
   // Bound subrequests per cron run (free tier); progress persists in D1.
@@ -1061,6 +1097,9 @@ async function pollEvm(ctx, chain) {
   return { latest, lastScannedBlock: last, detected, credited };
 }
 async function pollSolana(ctx, chain) {
+  if (!(await hasActiveInvoice(ctx, chain.key))) {
+    return { latest: null, detected: 0, credited: 0, skipped: 'no active invoices' };
+  }
   const cs = await chainState(ctx, chain.key);
   let tokenAccount = cs.token_account;
   if (!tokenAccount) {
@@ -2619,6 +2658,20 @@ async function route(ctx, req) {
     if (inv.status === 'pending' && ctx.now() > inv.expires_at_ms) {
       await ctx.db.prepare("UPDATE crypto_invoices SET status='expired' WHERE id=?").bind(inv.id).run();
       inv.status = 'expired';
+    }
+    // "I've sent it" check: the page polls this every 15s, so scan the
+    // chain on demand instead of making the customer wait for the
+    // 1-minute cron. Late payments (expired, <24h) still match here.
+    if (inv.status !== 'paid') {
+      try {
+        const chain = ctx.c.chains[inv.chain];
+        if (chain && chain.address) {
+          if (chain.type === 'solana') await pollSolana(ctx, chain);
+          else await pollEvm(ctx, chain);
+          const fresh = await getInvoiceRow(ctx, inv.id);
+          if (fresh) return json(ctx, req, 200, publicInvoice(ctx, fresh));
+        }
+      } catch { /* cron remains the fallback */ }
     }
     return json(ctx, req, 200, publicInvoice(ctx, inv));
   }

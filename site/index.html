@@ -1857,7 +1857,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             '<button class="btn btn-ghost zpay-copy-amount" type="button" data-zpay-copy="amount"' + (dead ? " disabled" : "") + ">" + COPY_ICON + "Copy Amount</button>" +
           "</div></div>" +
           (i.status === "paid" ? '<div class="inv-done">✓ Paid — ' + credits(i.creditNgn) + " added</div>" : "") +
-          (dead ? '<div class="inv-done expired">✕ Expired — tap Pay with ZPay again</div>' : "") +
+          (dead ? '<div class="inv-done expired">✕ Expired — do not send now. If you already sent the exact amount, it can still credit within 24 hours; keep this page open or check your balance.</div>' : "") +
           '<div class="inv-meta">' +
             "<span>+" + credits(i.creditNgn) + "</span>" +
             "<span>Expires " + esc(new Date(i.expiresAt).toLocaleString()) + "</span>" +
@@ -2047,9 +2047,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
               cryptoPoll = setInterval(function () {
                 apiFetch("/api/wallet/fund/crypto/" + encodeURIComponent(inv.id)).then(function (i) {
                   show(i);
-                  if (i.status === "paid" || i.status === "expired") {
+                  if (i.status === "paid") {
                     clearInterval(cryptoPoll); cryptoPoll = null;
-                    if (i.status === "paid") { toast("Wallet credited"); loadAccount(); }
+                    toast("Wallet credited"); loadAccount();
                   }
                 }).catch(function () {});
               }, 15000);

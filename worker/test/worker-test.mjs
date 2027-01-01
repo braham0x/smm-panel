@@ -46,7 +46,9 @@ const BILLSTACK_SECRET = 'Bill_Stack-SEC-KEY-test';
 const POCKETFI_SECRET = 'pocketfi-test-secret';
 let supplierBalanceCalls = 0;
 const evmLogs = [];
+const polyLogs = [];
 let bscBlock = 1000;
+let polyBlock = 1000;
 async function mockFetch(url, init = {}) {
   const u = String(url);
   const reply = (obj, status = 200) => new Response(JSON.stringify(obj),
@@ -188,19 +190,22 @@ async function mockFetch(url, init = {}) {
     if (u.endsWith('/dedicated_account')) return reply({ status: true, data: {
       account_number: '0123456789', account_name: 'Zorva/A', bank: { name: 'Wema', slug: 'wema-bank' } } });
   }
-  if (u.includes('bsc-dataseed') || u.includes('defibit') || u.includes('ninicoin')) {
+  if (u.includes('bsc-rpc') || u.includes('bsc.drpc') || u.includes('bsc-dataseed')) {
     const { method } = JSON.parse(init.body);
     if (method === 'eth_blockNumber') return reply({ jsonrpc: '2.0', id: 1, result: '0x' + bscBlock.toString(16) });
     if (method === 'eth_getLogs') return reply({ jsonrpc: '2.0', id: 1, result: evmLogs.splice(0) });
   }
   if (u.includes('polygon') || u.includes('1rpc')) {
     const { method } = JSON.parse(init.body);
-    if (method === 'eth_blockNumber') return reply({ jsonrpc: '2.0', id: 1, result: '0x100' });
-    if (method === 'eth_getLogs') return reply({ jsonrpc: '2.0', id: 1, result: [] });
+    if (method === 'eth_blockNumber') return reply({ jsonrpc: '2.0', id: 1, result: '0x' + polyBlock.toString(16) });
+    if (method === 'eth_getLogs') return reply({ jsonrpc: '2.0', id: 1, result: polyLogs.splice(0) });
   }
   if (u.includes('solana')) {
     const { method } = JSON.parse(init.body);
-    if (method === 'getTokenAccountsByOwner') return reply({ jsonrpc: '2.0', id: 1, result: { value: [] } });
+    if (method === 'getTokenAccountsByOwner') return reply({ jsonrpc: '2.0', id: 1,
+      result: { value: globalThis.__solAta ? [{ pubkey: 'ATA111' }] : [] } });
+    if (method === 'getSignaturesForAddress') return reply({ jsonrpc: '2.0', id: 1, result: globalThis.__solSigs || [] });
+    if (method === 'getTransaction') return reply({ jsonrpc: '2.0', id: 1, result: globalThis.__solTx || null });
     if (method === 'getSlot') return reply({ jsonrpc: '2.0', id: 1, result: 5000 });
   }
   if (u.includes('oauth2.googleapis.com/token')) {
@@ -327,7 +332,9 @@ await test('zpay minimum $1 and health rate', async () => {
   assert.equal(low.status, 400);
   const one = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 1, network: 'bep20' } });
   assert.equal(one.status, 201);
-  assert.equal(one.data.creditNgn, 1500);
+  assert.ok(parseFloat(one.data.amountUsdt) >= 1.001 && parseFloat(one.data.amountUsdt) <= 1.099,
+    'suffix max $0.099: ' + one.data.amountUsdt);
+  assert.equal(one.data.creditNgn, Math.round(parseFloat(one.data.amountUsdt) * 1500 * 100) / 100);
   const h = await call('GET', '/api/health');
   assert.equal(h.data.zpay.minUsd, 1);
   assert.equal(h.data.zpay.creditsPerUsd, 1500);
@@ -348,11 +355,91 @@ await test('crypto invoice + cron poll credits after confirmations, replay safe'
   poll = await app.scheduled();
   assert.equal(poll.perChain.bep20.credited, 1);
   const w = await call('GET', '/api/wallet/me', { token });
-  assert.equal(w.data.balanceKobo, 100000 + 10 * 1500 * 100);
+  assert.equal(w.data.balanceKobo, 100000 + Math.round(milli * 1500 * 100 / 1000));
   const got = await call('GET', '/api/wallet/fund/crypto/' + inv.data.id, { token });
   assert.equal(got.data.status, 'paid');
   poll = await app.scheduled();
   assert.equal(poll.credited, 0);
+});
+
+await test('zpay wrong amount: no credit, Braham alerted; late expired payment credits', async () => {
+  const before = (await call('GET', '/api/wallet/me', { token })).data.balanceKobo;
+  const inv = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 2, network: 'bep20' } });
+  assert.equal(inv.status, 201);
+  globalThis.__telegramAlerts = [];
+  // customer sends exactly $2.000 instead of the exact invoice amount
+  evmLogs.push({ transactionHash: '0xwrong', logIndex: '0x0',
+    blockNumber: '0x' + bscBlock.toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '33'.repeat(20)],
+    data: '0x' + (2000n * (10n ** 15n)).toString(16) });
+  bscBlock += 1;
+  let poll = await app.scheduled();
+  assert.equal(poll.perChain.bep20.detected, 0);
+  assert.ok(globalThis.__telegramAlerts.some((a) => /unmatched USDT/.test(a.text)), 'unmatched alert sent');
+  assert.equal((await call('GET', '/api/wallet/me', { token })).data.balanceKobo, before);
+  // late: force-expire, then exact amount arrives within 24h window
+  const milli = Math.round(parseFloat(inv.data.amountUsdt) * 1000);
+  evmLogs.push({ transactionHash: '0xlate', logIndex: '0x0',
+    blockNumber: '0x' + bscBlock.toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '33'.repeat(20)],
+    data: '0x' + (BigInt(milli) * (10n ** 15n)).toString(16) });
+  bscBlock += 20;
+  poll = await app.scheduled();
+  assert.equal(poll.perChain.bep20.credited, 1);
+  const got = await call('GET', '/api/wallet/fund/crypto/' + inv.data.id, { token });
+  assert.equal(got.data.status, 'paid');
+  assert.equal((await call('GET', '/api/wallet/me', { token })).data.balanceKobo,
+    before + Math.round(milli * 150));
+});
+await test('zpay polygon + solana invoices credit; idle chains skip scanning', async () => {
+  const pinv = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 3, network: 'polygon' } });
+  assert.equal(pinv.status, 201);
+  const pmilli = Math.round(parseFloat(pinv.data.amountUsdt) * 1000);
+  polyLogs.push({ transactionHash: '0xpoly1', logIndex: '0x0',
+    blockNumber: '0x' + (polyBlock - 70).toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '44'.repeat(20)],
+    data: '0x' + (BigInt(pmilli) * 1000n).toString(16) }); // 6 decimals
+  polyBlock += 1;
+  let poll = await app.scheduled();
+  assert.equal(poll.perChain.polygon.credited, 1);
+  assert.equal((await call('GET', '/api/wallet/fund/crypto/' + pinv.data.id, { token })).data.status, 'paid');
+  const sinv = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 4, network: 'solana' } });
+  assert.equal(sinv.status, 201);
+  const smilli = Math.round(parseFloat(sinv.data.amountUsdt) * 1000);
+  globalThis.__solAta = true;
+  globalThis.__solSigs = [{ signature: 'solSig1', slot: 4990, err: null }];
+  globalThis.__solTx = { meta: { preTokenBalances: [{ accountIndex: 1, mint: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', uiTokenAmount: { amount: '0' } }],
+      postTokenBalances: [{ accountIndex: 1, mint: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', uiTokenAmount: { amount: String(smilli * 1000) } }] },
+    transaction: { message: { accountKeys: [{ pubkey: 'sender' }, { pubkey: 'ATA111' }] } } };
+  poll = await app.scheduled();
+  assert.equal(poll.perChain.solana.credited, 1);
+  assert.equal((await call('GET', '/api/wallet/fund/crypto/' + sinv.data.id, { token })).data.status, 'paid');
+  globalThis.__solSigs = []; globalThis.__solAta = false;
+});
+await test('zpay expired invoice paid late within 24h still credits (paid_late)', async () => {
+  const app2 = createHandler({ ...env, DB: fakeD1(), CRYPTO_INVOICE_EXPIRY_MINUTES: '-1' },
+    { fetchImpl: mockFetch });
+  const c2 = async (method, path, { body, token: tk } = {}) => {
+    const res = await app2.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(tk ? { Authorization: 'Bearer ' + tk } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const reg = await c2('POST', '/api/auth/register', { body: { email: 'late@test.com', password: 'password123' } });
+  const inv = await c2('POST', '/api/wallet/fund/crypto',
+    { token: reg.data.token, body: { amountUsd: 1, network: 'bep20' } });
+  assert.equal(inv.status, 201);
+  const milli = Math.round(parseFloat(inv.data.amountUsdt) * 1000);
+  evmLogs.push({ transactionHash: '0xpaidlate', logIndex: '0x0',
+    blockNumber: '0x' + bscBlock.toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '55'.repeat(20)],
+    data: '0x' + (BigInt(milli) * (10n ** 15n)).toString(16) });
+  bscBlock += 20;
+  const poll = await app2.scheduled(); // expires first, then matches late
+  assert.equal(poll.perChain.bep20.credited, 1);
+  const got = await c2('GET', '/api/wallet/fund/crypto/' + inv.data.id, { token: reg.data.token });
+  assert.equal(got.data.status, 'paid'); assert.equal(got.data.paidLate, true);
 });
 await test('support ticket FAQ + lookup privacy + admin reply', async () => {
   const t = await call('POST', '/api/support/tickets', { body: { name: 'A', email: 'a@test.com',
