@@ -21,6 +21,7 @@ function fakeD1() {
   sqlite.exec(readFileSync(new URL('../migrations/0006_zpay_merchants.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0007_gateway_payments.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0008_webhook_events.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0009_zpay_payouts.sql', import.meta.url), 'utf8'));
   const wrap = (sql, binds = []) => ({
     bind(...b) { return wrap(sql, b); },
     async first() { return sqlite.prepare(sql).get(...binds) ?? null; },
@@ -802,6 +803,77 @@ await test('zpay merchant: register, approve, invoice idempotent, paid webhook s
   const bal = await call('GET', '/api/zpay/balance', { token: mtoken });
   assert.equal(bal.data.paidInvoices, 1);
   assert.equal(bal.data.feesUsdt, '0.200');
+});
+
+await test('zpay v2: onboarding validation, test mode, payout ledger, rotation, suspend', async () => {
+  const badAddr = await call('POST', '/api/zpay/merchants/register', { body: {
+    businessName: 'Bad Addr', email: 'badaddr@test.com', payoutNetwork: 'solana',
+    payoutAddress: '0x' + '11'.repeat(20) } });
+  assert.equal(badAddr.status, 400);
+  const reg = await call('POST', '/api/zpay/merchants/register', { body: {
+    businessName: 'Payout Shop', email: 'payout@test.com',
+    website: 'https://merchant.example', useCase: 'digital goods',
+    webhookUrl: 'https://merchant.example/zpay-webhook',
+    payoutNetwork: 'bep20', payoutAddress: '0x' + 'ab'.repeat(20) } });
+  assert.equal(reg.status, 201);
+  const admin = { headers: { 'x-admin-token': 'admin-token-1234567890' } };
+  const appr = await call('POST', `/api/admin/zpay/merchants/${reg.data.id}/approve`, { body: {}, ...admin });
+  assert.equal(appr.status, 200);
+  let key = appr.data.apiKey;
+  const me = await call('GET', '/api/zpay/me', { token: key });
+  assert.equal(me.data.payoutNetwork, 'bep20'); assert.equal(me.data.feePercent, 1);
+  // webhook test + test-mode invoice: signed webhook, no balance
+  globalThis.__zpayWebhooks = [];
+  const wt = await call('POST', '/api/zpay/webhooks/test', { token: key, body: {} });
+  assert.equal(wt.data.delivered, true);
+  const tinv = await call('POST', '/api/zpay/invoices', { token: key,
+    body: { amountUsd: 20, network: 'bep20', reference: 'test-1', test: true } });
+  assert.equal(tinv.data.status, 'test_pending'); assert.equal(tinv.data.test, true);
+  const sim = await call('POST', `/api/zpay/invoices/${tinv.data.id}/simulate-paid`, { token: key, body: {} });
+  assert.equal(sim.data.status, 'test_paid');
+  assert.equal(globalThis.__zpayWebhooks.at(-1).body.test, true);
+  let bal = await call('GET', '/api/zpay/balance', { token: key });
+  assert.equal(bal.data.availableUsdt, '0.000');
+  const poFail = await call('POST', '/api/zpay/payouts', { token: key, body: { amountUsd: 5 } });
+  assert.equal(poFail.status, 400);
+  // real paid invoice -> payout ledger deducts requested, then paid
+  const inv = await call('POST', '/api/zpay/invoices', { token: key,
+    body: { amountUsd: 20, network: 'bep20', reference: 'real-1' } });
+  const milli = Math.round(parseFloat(inv.data.amountUsdt) * 1000);
+  evmLogs.push({ transactionHash: '0xzpay2', logIndex: '0x0',
+    blockNumber: '0x' + (bscBlock - 1).toString(16),
+    topics: ['0xddf252ad', '0x' + '0'.repeat(24) + '22'.repeat(20)],
+    data: '0x' + (BigInt(milli) * (10n ** 15n)).toString(16) });
+  bscBlock += 20; await app.scheduled();
+  bal = await call('GET', '/api/zpay/balance', { token: key });
+  const avail = parseFloat(bal.data.availableUsdt);
+  assert.ok(avail > 19 && avail < 20, 'available ' + avail);
+  const po = await call('POST', '/api/zpay/payouts', { token: key,
+    body: { amountUsd: 10, reference: 'po-1' } });
+  assert.equal(po.status, 201); assert.equal(po.data.status, 'requested');
+  const poAgain = await call('POST', '/api/zpay/payouts', { token: key,
+    body: { amountUsd: 10, reference: 'po-1' } });
+  assert.equal(poAgain.data.id, po.data.id); // idempotent
+  assert.equal((await call('POST', '/api/zpay/payouts', { token: key,
+    body: { amountUsd: 15, reference: 'po-2' } })).status, 400); // overdraw blocked
+  const paid = await call('POST', `/api/admin/zpay/payouts/${po.data.id}/paid`,
+    { body: { txHash: '0xpayouttx' }, ...admin });
+  assert.equal(paid.data.status, 'paid');
+  bal = await call('GET', '/api/zpay/balance', { token: key });
+  assert.equal(bal.data.paidOutUsdt, '10.000');
+  // cancel + key rotation + suspend/reactivate
+  const cinv = await call('POST', '/api/zpay/invoices', { token: key,
+    body: { amountUsd: 5, network: 'bep20', reference: 'cancel-1' } });
+  const cancelled = await call('POST', `/api/zpay/invoices/${cinv.data.id}/cancel`, { token: key, body: {} });
+  assert.equal(cancelled.data.status, 'cancelled');
+  const rot = await call('POST', '/api/zpay/keys/rotate', { token: key, body: {} });
+  assert.equal((await call('GET', '/api/zpay/me', { token: key })).status, 401);
+  key = rot.data.apiKey;
+  assert.equal((await call('GET', '/api/zpay/me', { token: key })).status, 200);
+  await call('POST', `/api/admin/zpay/merchants/${reg.data.id}/suspend`, { body: {}, ...admin });
+  assert.equal((await call('GET', '/api/zpay/me', { token: key })).status, 401);
+  await call('POST', `/api/admin/zpay/merchants/${reg.data.id}/reactivate`, { body: {}, ...admin });
+  assert.equal((await call('GET', '/api/zpay/me', { token: key })).status, 200);
 });
 
 await test('kora initialize + webhook credits once, bad sig 401, verify idempotent', async () => {

@@ -70,7 +70,8 @@ svg text{fill:var(--mut);font-size:10px}
 <h2>Supplier balances <button class="ghost" id="supBtn" onclick="refreshSuppliers()">Check now</button></h2>
 <div class="wrap" id="suppliers"></div>
 
-<h2>ZPay merchants awaiting approval</h2><div class="wrap" id="merchants"></div>
+<h2>ZPay merchants</h2><div class="wrap" id="merchants"></div>
+<h2>ZPay payouts (manual settlement)</h2><div class="wrap" id="zpayPayouts"></div>
 <h2>Recent support tickets</h2><div class="wrap" id="tickets"></div>
 <h2>Telegram / manual requests</h2><div class="wrap" id="manual"></div>
 
@@ -143,6 +144,22 @@ async function approveMerchant(id,btn){
   catch(e){msg('Approve failed: '+e.message);btn.disabled=false}
 }
 
+async function merchantAction(id,action,btn){
+  if(!confirm(action+' this ZPay merchant?'))return;
+  btn.disabled=true;
+  try{const d=await api('/api/admin/zpay/merchants/'+encodeURIComponent(id)+'/'+action,{method:'POST',body:'{}'});
+    msg(d.apiKey?('New API key (shown once): '+d.apiKey):('Merchant '+action+' done: '+(d.status||'')));await load();}
+  catch(e){msg(action+' failed: '+e.message);btn.disabled=false}
+}
+async function payoutAction(id,action,btn){
+  let body={};
+  if(action==='paid'){const tx=prompt('Paste payout tx hash (send USDT first, then mark paid):');if(!tx)return;body={txHash:tx};}
+  else if(!confirm('Reject this payout? Amount returns to merchant available balance.'))return;
+  btn.disabled=true;
+  try{await api('/api/admin/zpay/payouts/'+encodeURIComponent(id)+'/'+action,{method:'POST',body:JSON.stringify(body)});
+    msg('Payout '+action+'.');await load();}
+  catch(e){msg('Payout '+action+' failed: '+e.message);btn.disabled=false}
+}
 async function load(){
   token=document.getElementById('tok').value.trim()||sessionStorage.getItem('zorvaAdmin')||'';
   if(!token)return;
@@ -193,9 +210,20 @@ async function load(){
   table('suppliers',['Supplier','Balance','Status','Checked'],
     d.supplierBalances.map(s=>[esc(s.supplier),esc(s.balance+' '+s.currency),
       s.low?'<span class="warn">LOW — top up</span>':'<span class="pos">ok</span>',when(s.updated_at)]));
-  table('merchants',['Applied','Business','Email','Action'],
-    (d.pendingMerchants||[]).map(m=>[when(m.created_at),esc(m.business_name),esc(m.email),
-      `<button onclick="approveMerchant('${esc(m.id)}',this)">Approve</button>`]));
+  table('merchants',['Applied','Business','Email','Status','Payout','Action'],
+    (d.zpayMerchants||[]).map(m=>[when(m.createdAt),esc(m.businessName)+(m.useCase?'<br><small>'+esc(m.useCase)+'</small>':''),esc(m.email),esc(m.status),
+      esc((m.payoutNetwork||'-')+' '+(m.payoutAddress||'')),
+      m.status==='pending'
+        ? `<button onclick="approveMerchant('${esc(m.id)}',this)">Approve</button> <button onclick="merchantAction('${esc(m.id)}','reject',this)">Reject</button>`
+        : m.status==='active'
+          ? `<button onclick="merchantAction('${esc(m.id)}','suspend',this)">Suspend</button> <button onclick="merchantAction('${esc(m.id)}','rotate-key',this)">Rotate key</button>`
+          : m.status==='suspended'
+            ? `<button onclick="merchantAction('${esc(m.id)}','reactivate',this)">Reactivate</button>` : '']));
+  table('zpayPayouts',['Requested','Merchant','Amount','Network / address','Status','Action'],
+    (d.zpayPayouts||[]).map(x=>[when(x.createdAt),esc(x.businessName||x.merchantId),esc(x.amountUsdt+' USDT'),
+      esc(x.network+' '+x.address),esc(x.status)+(x.txHash?'<br><small>'+esc(x.txHash)+'</small>':''),
+      x.status==='requested'
+        ? `<button onclick="payoutAction('${esc(x.id)}','paid',this)">Mark paid</button> <button onclick="payoutAction('${esc(x.id)}','reject',this)">Reject</button>` : '']));
   table('tickets',['When','From','Category','Priority','Status'],
     (d.recentTickets||[]).map(x=>[when(x.created_at),esc(x.name)+' &lt;'+esc(x.email)+'&gt;',
       esc(x.category),esc(x.priority),esc(x.status)]));

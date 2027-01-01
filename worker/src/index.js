@@ -1023,7 +1023,7 @@ const formatUsdt = (milli) => `${Math.floor(milli / 1000)}.${String(milli % 1000
 const milliToRaw = (milli, decimals) => (BigInt(milli) * (10n ** BigInt(decimals - 3))).toString();
 const padTopic = (a) => '0x' + '0'.repeat(24) + a.slice(2).toLowerCase();
 
-async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNgn, network, merchantId, merchantReference, metadataJson, feeMilliUsd }) {
+async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNgn, network, merchantId, merchantReference, metadataJson, feeMilliUsd, testMode }) {
   const chainKey = normalizeNetwork(network);
   if (!chainKey) throw bad(`Unknown network "${network}". Use bep20, polygon or solana.`);
   const chain = ctx.c.chains[chainKey];
@@ -1046,7 +1046,7 @@ async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNg
     "SELECT COUNT(*) AS n FROM crypto_invoices WHERE customer_id=? AND status='pending'").bind(customerId).first();
   if (pending.n >= 10) throw err(429, 'Too many pending crypto invoices. Pay or let one expire first.');
   const reservedRows = (await ctx.db.prepare(
-    "SELECT amount_milli_usd FROM crypto_invoices WHERE chain=? AND status!='paid' AND created_at_ms>?")
+    "SELECT amount_milli_usd FROM crypto_invoices WHERE chain=? AND status IN ('pending','expired','detected') AND created_at_ms>?")
     .bind(chainKey, t - 24 * 3600 * 1000).all()).results || [];
   const reserved = new Set(reservedRows.map((r) => r.amount_milli_usd));
   const baseMilli = Math.round(baseUsd * 1000);
@@ -1068,9 +1068,9 @@ async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNg
   const expires = t + ctx.c.invoiceExpiryMin * 60000;
   await ctx.db.prepare(`INSERT INTO crypto_invoices(id,customer_id,email,chain,base_usd,amount_milli_usd,
     amount_raw,credit_kobo,status,created_at_ms,expires_at_ms,merchant_id,merchant_reference,metadata_json,fee_milli_usd)
-    VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)`)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .bind(id, customerId, email || null, chainKey, baseUsd, amountMilli,
-      milliToRaw(amountMilli, chain.decimals), creditKobo, t, expires,
+      milliToRaw(amountMilli, chain.decimals), creditKobo, testMode ? 'test_pending' : 'pending', t, expires,
       merchantId || null, merchantReference || null, metadataJson || null, feeMilliUsd || 0).run();
   return publicInvoice(ctx, await getInvoiceRow(ctx, id));
 }
@@ -1078,7 +1078,7 @@ const getInvoiceRow = (ctx, id) =>
   ctx.db.prepare('SELECT * FROM crypto_invoices WHERE id=?').bind(id).first();
 function publicInvoice(ctx, inv) {
   const chain = ctx.c.chains[inv.chain];
-  return { id: inv.id, status: inv.status, chain: inv.chain, network: chain.label,
+  return { id: inv.id, status: inv.status, test: String(inv.status).startsWith('test_'), chain: inv.chain, network: chain.label,
     token: 'USDT', contract: chain.contract, payToAddress: chain.address,
     amountUsdt: formatUsdt(inv.amount_milli_usd), baseUsd: inv.base_usd,
     creditKobo: inv.credit_kobo, creditNgn: inv.credit_kobo / 100,
@@ -1114,7 +1114,7 @@ async function matchTransfer(ctx, chain, t) {
     .bind(t.txHash, t.logIndex || 0).first();
   if (used) return false;
   const inv = await ctx.db.prepare(
-    `SELECT * FROM crypto_invoices WHERE chain=? AND status!='paid' AND tx_hash IS NULL
+    `SELECT * FROM crypto_invoices WHERE chain=? AND status IN ('pending','expired') AND tx_hash IS NULL
      AND amount_raw=? AND created_at_ms>? ORDER BY created_at_ms LIMIT 1`)
     .bind(chain.key, t.valueRaw, ctx.now() - 24 * 3600 * 1000).first();
   if (!inv) {
@@ -1351,20 +1351,29 @@ function validWebhookUrl(v) {
 async function handleZpayRegister(ctx, req) {
   await rateLimit(ctx, req, 'zpay-register', 5);
   const body = await readJson(req);
-  if (body.website) throw bad('Invalid submission.');
+  if (body.hp) throw bad('Invalid submission.'); // honeypot
   const businessName = String(body.businessName || '').trim();
   if (!businessName || businessName.length > 120) throw bad('businessName is required.');
   if (!validEmail(body.email)) throw bad('A valid email is required.');
   const webhookUrl = String(body.webhookUrl || '').trim() || null;
   if (!validWebhookUrl(webhookUrl)) throw bad('webhookUrl must be a public https URL.');
+  const website = String(body.website || '').trim().slice(0, 200) || null;
+  if (website && !validWebhookUrl(website)) throw bad('website must be a public https URL.');
+  const useCase = String(body.useCase || '').trim().slice(0, 500) || null;
+  const payoutNetwork = body.payoutNetwork ? normalizeNetwork(body.payoutNetwork) : null;
+  if (body.payoutNetwork && !payoutNetwork) throw bad('Unknown payoutNetwork. Use bep20, polygon or solana.');
+  const payoutAddress = String(body.payoutAddress || '').trim() || null;
+  if (payoutAddress && !validPayoutAddress(payoutNetwork || 'bep20', payoutAddress)) {
+    throw bad('payoutAddress does not match payoutNetwork. Check network and address.');
+  }
   const email = normEmail(body.email);
   const existing = await ctx.db.prepare('SELECT id,status FROM zpay_merchants WHERE email=?').bind(email).first();
   if (existing) return json(ctx, req, 200, { id: existing.id, status: existing.status,
     message: 'Already registered. Onboarding is manual; we will email your API key after approval.' });
   const id = 'ZPAY-M-' + randHex(5).toUpperCase();
-  await ctx.db.prepare(`INSERT INTO zpay_merchants(id,business_name,email,webhook_url,payout_address,status,created_at)
-    VALUES(?,?,?,?,?,'pending',?)`)
-    .bind(id, businessName, email, webhookUrl, String(body.payoutAddress || '').slice(0, 120) || null, nowIso()).run();
+  await ctx.db.prepare(`INSERT INTO zpay_merchants(id,business_name,email,webhook_url,payout_address,payout_network,website,use_case,status,created_at)
+    VALUES(?,?,?,?,?,?,?,?,'pending',?)`)
+    .bind(id, businessName, email, webhookUrl, payoutAddress, payoutNetwork, website, useCase, nowIso()).run();
   await ctx.notify(`🏢 ZPay merchant application: ${businessName} <${email}> id ${id}. Approve via admin endpoint.`);
   return json(ctx, req, 201, { id, status: 'pending',
     message: 'Application received. Onboarding is manual; API key issued after approval.' });
@@ -1373,7 +1382,7 @@ async function handleZpayApprove(ctx, req, id) {
   await requireAdmin(ctx, req);
   const merchant = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?').bind(id).first();
   if (!merchant) throw err(404, 'Merchant not found.');
-  if (merchant.status === 'active') throw bad('Merchant already active; keys are shown once only.');
+  if (merchant.status !== 'pending') throw bad(`Merchant is ${merchant.status}; only pending applications can be approved. Use rotate-key for a new key.`);
   const apiKey = 'zp_live_' + randHex(24);
   const webhookSecret = 'zp_whsec_' + randHex(24);
   await ctx.db.prepare(`UPDATE zpay_merchants SET status='active', api_key_hash=?, webhook_secret=?, approved_at=? WHERE id=?`)
@@ -1401,9 +1410,207 @@ async function handleZpayCreateInvoice(ctx, req) {
   const inv = await createCryptoInvoice(ctx, { customerId: 'merchant:' + merchant.id,
     email: merchant.email, amountUsd, network: body.network || body.chain || 'bep20',
     merchantId: merchant.id, merchantReference: reference,
-    metadataJson: metadata ? JSON.stringify(metadata) : null, feeMilliUsd: feeMilli });
+    metadataJson: metadata ? JSON.stringify(metadata) : null, feeMilliUsd: feeMilli,
+    testMode: body.test === true });
   const row = await getInvoiceRow(ctx, inv.id);
   return json(ctx, req, 201, zpayInvoiceOut(ctx, row));
+}
+
+// ----- ZPay merchant self-serve, payouts, test mode (2027-01-01) -----
+function validPayoutAddress(network, address) {
+  const a = String(address || '').trim();
+  if (!a) return false;
+  if (network === 'solana') return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a);
+  return /^0x[0-9a-fA-F]{40}$/.test(a); // bep20 / polygon
+}
+function merchantOut(m) {
+  return { id: m.id, businessName: m.business_name, email: m.email, status: m.status,
+    website: m.website || null, useCase: m.use_case || null,
+    webhookUrl: m.webhook_url || null, payoutNetwork: m.payout_network || null,
+    payoutAddress: m.payout_address || null, feeBps: m.fee_bps,
+    feePercent: m.fee_bps / 100, feeMinUsdt: '0.100',
+    networks: ['bep20', 'polygon', 'solana'], createdAt: m.created_at,
+    approvedAt: m.approved_at || null };
+}
+async function zpayBalance(ctx, merchantId) {
+  const agg = await ctx.db.prepare(
+    `SELECT COUNT(*) AS paid_count, COALESCE(SUM(amount_milli_usd),0) AS gross,
+     COALESCE(SUM(fee_milli_usd),0) AS fees FROM crypto_invoices
+     WHERE merchant_id=? AND status='paid'`).bind(merchantId).first();
+  const pay = await ctx.db.prepare(
+    `SELECT COALESCE(SUM(CASE WHEN status='requested' THEN amount_milli_usd END),0) AS pending,
+     COALESCE(SUM(CASE WHEN status='paid' THEN amount_milli_usd END),0) AS paid_out
+     FROM zpay_payouts WHERE merchant_id=?`).bind(merchantId).first();
+  const net = agg.gross - agg.fees;
+  const available = net - (pay.pending || 0) - (pay.paid_out || 0);
+  return { merchantId, paidInvoices: agg.paid_count,
+    grossUsdt: formatUsdt(agg.gross), feesUsdt: formatUsdt(agg.fees),
+    netUsdt: formatUsdt(net), payoutPendingUsdt: formatUsdt(pay.pending || 0),
+    paidOutUsdt: formatUsdt(pay.paid_out || 0),
+    availableUsdt: formatUsdt(Math.max(0, available)),
+    availableMilli: Math.max(0, available),
+    payout: 'Manual settlement in beta: POST /api/zpay/payouts, paid to your payout address after review.' };
+}
+function payoutOut(r) {
+  return { id: r.id, merchantId: r.merchant_id, amountUsdt: formatUsdt(r.amount_milli_usd),
+    network: r.network, address: r.address, reference: r.reference || null,
+    status: r.status, txHash: r.tx_hash || null, note: r.note || null,
+    createdAt: r.created_at, decidedAt: r.decided_at || null };
+}
+async function handleZpayPayoutCreate(ctx, req) {
+  await rateLimit(ctx, req, 'zpay-payouts', 20);
+  const merchant = await requireMerchant(ctx, req);
+  const body = await readJson(req);
+  const reference = String(body.reference || req.headers.get('idempotency-key') || '').trim() || null;
+  if (reference) {
+    const existing = await ctx.db.prepare(
+      'SELECT * FROM zpay_payouts WHERE merchant_id=? AND reference=?')
+      .bind(merchant.id, reference).first();
+    if (existing) return json(ctx, req, 200, payoutOut(existing));
+  }
+  const amountUsd = Number(body.amountUsd);
+  if (!Number.isFinite(amountUsd) || amountUsd < 5) throw bad('Payout minimum is $5 (manual settlement in beta).');
+  const amountMilli = Math.round(amountUsd * 1000);
+  const network = normalizeNetwork(body.network || merchant.payout_network || 'bep20');
+  if (!network) throw bad('Unknown network. Use bep20, polygon or solana.');
+  const address = String(body.address || merchant.payout_address || '').trim();
+  if (!validPayoutAddress(network, address)) {
+    throw bad(`A valid ${network} payout address is required. Check the network matches the address.`);
+  }
+  const bal = await zpayBalance(ctx, merchant.id);
+  if (amountMilli > bal.availableMilli) {
+    throw bad(`Insufficient available balance: ${bal.availableUsdt} USDT available.`);
+  }
+  const id = 'ZPAY-PO-' + randHex(6).toUpperCase();
+  await ctx.db.prepare(`INSERT INTO zpay_payouts
+    (id,merchant_id,amount_milli_usd,network,address,reference,status,created_at)
+    VALUES(?,?,?,?,?,?,'requested',?)`)
+    .bind(id, merchant.id, amountMilli, network, address, reference, nowIso()).run();
+  await ctx.notify(`🏦 ZPay payout requested: ${formatUsdt(amountMilli)} USDT (${network}) ` +
+    `for merchant ${merchant.id} (${merchant.business_name}) to ${address}. Payout id ${id}.`);
+  const row = await ctx.db.prepare('SELECT * FROM zpay_payouts WHERE id=?').bind(id).first();
+  return json(ctx, req, 201, payoutOut(row));
+}
+async function handleZpayRotateKey(ctx, req) {
+  const merchant = await requireMerchant(ctx, req);
+  const apiKey = 'zp_live_' + randHex(24);
+  await ctx.db.prepare('UPDATE zpay_merchants SET api_key_hash=? WHERE id=?')
+    .bind(await sha256Hex(apiKey), merchant.id).run();
+  return json(ctx, req, 200, { apiKey,
+    note: 'Shown once. Your old API key stopped working immediately.' });
+}
+async function handleZpayRotateWebhookSecret(ctx, req) {
+  const merchant = await requireMerchant(ctx, req);
+  const webhookSecret = 'zp_whsec_' + randHex(24);
+  await ctx.db.prepare('UPDATE zpay_merchants SET webhook_secret=? WHERE id=?')
+    .bind(webhookSecret, merchant.id).run();
+  return json(ctx, req, 200, { webhookSecret,
+    note: 'Shown once. Update your server; new deliveries sign with this secret.' });
+}
+async function handleZpayUpdateProfile(ctx, req) {
+  const merchant = await requireMerchant(ctx, req);
+  const body = await readJson(req);
+  let webhookUrl = merchant.webhook_url, payoutNetwork = merchant.payout_network,
+    payoutAddress = merchant.payout_address;
+  if (body.webhookUrl !== undefined) {
+    webhookUrl = String(body.webhookUrl || '').trim() || null;
+    if (!validWebhookUrl(webhookUrl)) throw bad('webhookUrl must be a public https URL.');
+  }
+  if (body.payoutNetwork !== undefined) {
+    payoutNetwork = normalizeNetwork(body.payoutNetwork);
+    if (!payoutNetwork) throw bad('Unknown payoutNetwork. Use bep20, polygon or solana.');
+  }
+  if (body.payoutAddress !== undefined) payoutAddress = String(body.payoutAddress || '').trim() || null;
+  if (payoutAddress && !validPayoutAddress(payoutNetwork || 'bep20', payoutAddress)) {
+    throw bad('payoutAddress does not match payoutNetwork.');
+  }
+  await ctx.db.prepare(
+    'UPDATE zpay_merchants SET webhook_url=?, payout_network=?, payout_address=? WHERE id=?')
+    .bind(webhookUrl, payoutNetwork, payoutAddress, merchant.id).run();
+  const fresh = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?')
+    .bind(merchant.id).first();
+  return json(ctx, req, 200, merchantOut(fresh));
+}
+async function handleZpayWebhookTest(ctx, req) {
+  await rateLimit(ctx, req, 'zpay-webhook-test', 20);
+  const merchant = await requireMerchant(ctx, req);
+  if (!merchant.webhook_url) throw bad('Set a webhookUrl first (PATCH /api/zpay/me).');
+  const payload = { event: 'webhook.test', test: true, merchantId: merchant.id,
+    sentAt: nowIso(), message: 'ZPay webhook test. Verify X-ZPay-Signature with your webhook secret.' };
+  const raw = JSON.stringify(payload);
+  const sig = await hmacHex(merchant.webhook_secret || '', raw);
+  try {
+    const res = await ctx.fetchImpl(merchant.webhook_url, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ZPay-Event': 'webhook.test',
+        'X-ZPay-Signature': 'sha256=' + sig }, body: raw });
+    return json(ctx, req, 200, { delivered: res.ok, status: res.status, event: 'webhook.test' });
+  } catch (e) {
+    return json(ctx, req, 200, { delivered: false, error: String(e.message).slice(0, 200) });
+  }
+}
+async function handleZpaySimulatePaid(ctx, req, id) {
+  const merchant = await requireMerchant(ctx, req);
+  const inv = await getInvoiceRow(ctx, id);
+  if (!inv || inv.merchant_id !== merchant.id) throw err(404, 'Invoice not found.');
+  if (inv.status !== 'test_pending') {
+    throw bad('Only a test invoice (test:true at creation) can be simulated. Real invoices pay on-chain.');
+  }
+  await ctx.db.prepare("UPDATE crypto_invoices SET status='test_paid', paid_at=? WHERE id=?")
+    .bind(nowIso(), id).run();
+  const fresh = await getInvoiceRow(ctx, id);
+  // Signed webhook exactly like a real payment, flagged test:true.
+  if (merchant.webhook_url) {
+    const payload = { event: 'invoice.paid', test: true, invoice: zpayInvoiceOut(ctx, fresh) };
+    await ctx.db.prepare(`INSERT OR IGNORE INTO zpay_webhook_deliveries
+      (id,merchant_id,invoice_id,event,payload_json,status,attempts,next_attempt_ms,created_at)
+      VALUES(?,?,?,'invoice.paid',?,'pending',0,?,?)`)
+      .bind('ZPAY-WH-' + randHex(6).toUpperCase(), merchant.id, id,
+        JSON.stringify(payload), ctx.now(), nowIso()).run();
+    await deliverZpayWebhooks(ctx);
+  }
+  return json(ctx, req, 200, zpayInvoiceOut(ctx, fresh));
+}
+async function handleAdminZpayMerchantAction(ctx, req, id, action) {
+  await requireAdmin(ctx, req);
+  const merchant = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?').bind(id).first();
+  if (!merchant) throw err(404, 'Merchant not found.');
+  if (action === 'reject') {
+    if (merchant.status === 'active') throw bad('Active merchant: suspend instead of reject.');
+    await ctx.db.prepare("UPDATE zpay_merchants SET status='rejected', rejected_at=? WHERE id=?")
+      .bind(nowIso(), id).run();
+  } else if (action === 'suspend') {
+    await ctx.db.prepare("UPDATE zpay_merchants SET status='suspended' WHERE id=?").bind(id).run();
+  } else if (action === 'reactivate') {
+    if (!merchant.api_key_hash) throw bad('Merchant was never approved; approve first.');
+    await ctx.db.prepare("UPDATE zpay_merchants SET status='active' WHERE id=?").bind(id).run();
+  } else if (action === 'rotate-key') {
+    const apiKey = 'zp_live_' + randHex(24);
+    await ctx.db.prepare('UPDATE zpay_merchants SET api_key_hash=? WHERE id=?')
+      .bind(await sha256Hex(apiKey), id).run();
+    return json(ctx, req, 200, { id, apiKey, note: 'Shown once; old key is dead.' });
+  }
+  const fresh = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?').bind(id).first();
+  return json(ctx, req, 200, merchantOut(fresh));
+}
+async function handleAdminZpayPayoutAction(ctx, req, id, action) {
+  await requireAdmin(ctx, req);
+  const body = await readJson(req).catch(() => ({}));
+  const row = await ctx.db.prepare('SELECT * FROM zpay_payouts WHERE id=?').bind(id).first();
+  if (!row) throw err(404, 'Payout not found.');
+  if (row.status !== 'requested') throw bad(`Payout already ${row.status}.`);
+  if (action === 'paid') {
+    const txHash = String(body.txHash || '').trim();
+    if (!txHash) throw bad('txHash is required to mark a payout paid.');
+    await ctx.db.prepare(
+      "UPDATE zpay_payouts SET status='paid', tx_hash=?, note=?, decided_at=? WHERE id=?")
+      .bind(txHash.slice(0, 200), String(body.note || '').slice(0, 300) || null, nowIso(), id).run();
+  } else {
+    await ctx.db.prepare(
+      "UPDATE zpay_payouts SET status='rejected', note=?, decided_at=? WHERE id=?")
+      .bind(String(body.note || '').slice(0, 300) || null, nowIso(), id).run();
+  }
+  const fresh = await ctx.db.prepare('SELECT * FROM zpay_payouts WHERE id=?').bind(id).first();
+  return json(ctx, req, 200, payoutOut(fresh));
 }
 
 // ---------- support ----------
@@ -2705,7 +2912,7 @@ async function handleAdminOverview(ctx, req) {
   const since = `datetime('now','-${days} days')`;
   const [recentOrders, recentDeposits, recentUsers, recentVn, recentManual,
          topServices, topVn, depChannels, orderStatuses, vnStatuses,
-         dailyDep, dailySales, dailyVn, dailyUsers, recentTickets, pendingMerchants] = await Promise.all([
+         dailyDep, dailySales, dailyVn, dailyUsers, recentTickets, pendingMerchants, zpayMerchants, zpayPayouts] = await Promise.all([
     all(`SELECT o.id,o.service_name,o.quantity,o.price_kobo,o.refunded_kobo,o.charge_usd,o.status,o.created_at,w.email
          FROM orders o LEFT JOIN wallets w ON w.customer_id=o.customer_id ORDER BY o.created_at DESC LIMIT 25`),
     all(`SELECT l.reference,l.amount_kobo,l.channel,l.created_at,w.email FROM ledger l
@@ -2743,6 +2950,10 @@ async function handleAdminOverview(ctx, req) {
          ORDER BY created_at DESC LIMIT 10`),
     all(`SELECT id,business_name,email,status,created_at FROM zpay_merchants
          WHERE status='pending' ORDER BY created_at DESC LIMIT 10`),
+    all(`SELECT * FROM zpay_merchants ORDER BY created_at DESC LIMIT 50`),
+    all(`SELECT p.*, m.business_name, m.email FROM zpay_payouts p
+         JOIN zpay_merchants m ON m.id=p.merchant_id
+         ORDER BY (p.status='requested') DESC, p.created_at DESC LIMIT 50`),
   ]);
   // Profit estimate: net sales (credits = NGN) minus supplier cost in USD
   // converted at the panel rate. Deposits are liabilities, not profit.
@@ -2772,7 +2983,9 @@ async function handleAdminOverview(ctx, req) {
   return json(ctx, req, 200, { ok: true, at: nowIso(), analytics,
     users, wallets, ledger, orders, virtualNumbers: vn, crypto, manual, tickets, merchants,
     supplierBalances: suppliers, recentOrders, recentDeposits, recentUsers, recentVn, recentManual,
-    recentTickets, pendingMerchants });
+    recentTickets, pendingMerchants,
+    zpayMerchants: zpayMerchants.map(merchantOut),
+    zpayPayouts: zpayPayouts.map((r) => ({ ...payoutOut(r), businessName: r.business_name, email: r.email })) });
 }
 
 async function route(ctx, req) {
@@ -2826,7 +3039,7 @@ async function route(ctx, req) {
       telegramAlerts: { configured: Boolean(ctx.c.telegramToken && ctx.c.telegramChat) },
       virtualNumbers: { configured: vnConfigured(ctx),
         grizzly: Boolean(ctx.c.grizzlyApiKey), fivesim: fivesimConfigured(ctx) },
-      zpay: { configured: true, feeBps: 100, networks: ['bep20','polygon','solana'],
+      zpay: { configured: true, feeBps: 100, feeMinUsdt: '0.100', payoutMinUsd: 5, settlement: 'manual-beta', testMode: true, networks: ['bep20','polygon','solana'],
         minUsd: 1, creditsPerUsd: ctx.c.usdNgnRate },
       supplierBalances: { alertsEnabled: ctx.c.balAlertsEnabled,
         pollMinutes: ctx.c.balPollMin, dailySummaryWat: '08:00',
@@ -2929,11 +3142,59 @@ async function route(ctx, req) {
   if (m === 'GET' && p === '/api/admin/zpay/merchants') {
     await requireAdmin(ctx, req);
     const rows = (await ctx.db.prepare(
-      'SELECT id,business_name,email,webhook_url,status,fee_bps,created_at,approved_at FROM zpay_merchants ORDER BY created_at DESC LIMIT 100').all()).results || [];
-    return json(ctx, req, 200, { merchants: rows });
+      'SELECT * FROM zpay_merchants ORDER BY created_at DESC LIMIT 100').all()).results || [];
+    return json(ctx, req, 200, { merchants: rows.map(merchantOut) });
   }
   match = p.match(/^\/api\/admin\/zpay\/merchants\/([^/]+)\/approve$/);
   if (match && m === 'POST') return handleZpayApprove(ctx, req, decodeURIComponent(match[1]));
+  match = p.match(/^\/api\/admin\/zpay\/merchants\/([^/]+)\/(reject|suspend|reactivate|rotate-key)$/);
+  if (match && m === 'POST') return handleAdminZpayMerchantAction(ctx, req, decodeURIComponent(match[1]), match[2]);
+  if (m === 'GET' && p === '/api/admin/zpay/payouts') {
+    await requireAdmin(ctx, req);
+    const rows = (await ctx.db.prepare(
+      `SELECT p.*, m.business_name, m.email FROM zpay_payouts p
+       JOIN zpay_merchants m ON m.id=p.merchant_id
+       ORDER BY (p.status='requested') DESC, p.created_at DESC LIMIT 100`).all()).results || [];
+    return json(ctx, req, 200, { payouts: rows.map((r) => ({ ...payoutOut(r),
+      businessName: r.business_name, email: r.email })) });
+  }
+  match = p.match(/^\/api\/admin\/zpay\/payouts\/([^/]+)\/(paid|reject)$/);
+  if (match && m === 'POST') return handleAdminZpayPayoutAction(ctx, req, decodeURIComponent(match[1]), match[2]);
+  if (m === 'GET' && p === '/api/zpay/me') {
+    const merchant = await requireMerchant(ctx, req);
+    return json(ctx, req, 200, merchantOut(merchant));
+  }
+  if (m === 'PATCH' && p === '/api/zpay/me') return handleZpayUpdateProfile(ctx, req);
+  if (m === 'POST' && p === '/api/zpay/keys/rotate') return handleZpayRotateKey(ctx, req);
+  if (m === 'POST' && p === '/api/zpay/webhook-secret/rotate') return handleZpayRotateWebhookSecret(ctx, req);
+  if (m === 'POST' && p === '/api/zpay/webhooks/test') return handleZpayWebhookTest(ctx, req);
+  if (m === 'GET' && p === '/api/zpay/webhooks/deliveries') {
+    const merchant = await requireMerchant(ctx, req);
+    const rows = (await ctx.db.prepare(
+      `SELECT id,invoice_id,event,status,attempts,last_error,created_at,delivered_at
+       FROM zpay_webhook_deliveries WHERE merchant_id=? ORDER BY created_at DESC LIMIT 50`)
+      .bind(merchant.id).all()).results || [];
+    return json(ctx, req, 200, { deliveries: rows });
+  }
+  match = p.match(/^\/api\/zpay\/webhooks\/deliveries\/([^/]+)\/redeliver$/);
+  if (match && m === 'POST') {
+    const merchant = await requireMerchant(ctx, req);
+    const upd = await ctx.db.prepare(
+      `UPDATE zpay_webhook_deliveries SET status='pending', attempts=0, next_attempt_ms=?
+       WHERE id=? AND merchant_id=? AND status!='delivered'`)
+      .bind(ctx.now(), decodeURIComponent(match[1]), merchant.id).run();
+    if (!upd.meta || upd.meta.changes === 0) throw err(404, 'Delivery not found or already delivered.');
+    const r = await deliverZpayWebhooks(ctx);
+    return json(ctx, req, 200, { ok: true, ...r });
+  }
+  if (m === 'POST' && p === '/api/zpay/payouts') return handleZpayPayoutCreate(ctx, req);
+  if (m === 'GET' && p === '/api/zpay/payouts') {
+    const merchant = await requireMerchant(ctx, req);
+    const rows = (await ctx.db.prepare(
+      'SELECT * FROM zpay_payouts WHERE merchant_id=? ORDER BY created_at DESC LIMIT 50')
+      .bind(merchant.id).all()).results || [];
+    return json(ctx, req, 200, { payouts: rows.map(payoutOut) });
+  }
   if (m === 'POST' && p === '/api/zpay/invoices') return handleZpayCreateInvoice(ctx, req);
   if (m === 'GET' && p === '/api/zpay/invoices') {
     const merchant = await requireMerchant(ctx, req);
@@ -2944,14 +3205,22 @@ async function route(ctx, req) {
   }
   if (m === 'GET' && p === '/api/zpay/balance') {
     const merchant = await requireMerchant(ctx, req);
-    const agg = await ctx.db.prepare(
-      `SELECT COUNT(*) AS paid_count, COALESCE(SUM(amount_milli_usd),0) AS gross,
-       COALESCE(SUM(fee_milli_usd),0) AS fees FROM crypto_invoices
-       WHERE merchant_id=? AND status='paid'`).bind(merchant.id).first();
-    return json(ctx, req, 200, { merchantId: merchant.id, paidInvoices: agg.paid_count,
-      grossUsdt: formatUsdt(agg.gross), feesUsdt: formatUsdt(agg.fees),
-      netUsdt: formatUsdt(agg.gross - agg.fees),
-      payout: 'Manual settlement in MVP; contact support to withdraw net balance.' });
+    const bal = await zpayBalance(ctx, merchant.id);
+    const { availableMilli, ...out } = bal;
+    return json(ctx, req, 200, out);
+  }
+  match = p.match(/^\/api\/zpay\/invoices\/([^/]+)\/simulate-paid$/);
+  if (match && m === 'POST') return handleZpaySimulatePaid(ctx, req, decodeURIComponent(match[1]));
+  match = p.match(/^\/api\/zpay\/invoices\/([^/]+)\/cancel$/);
+  if (match && m === 'POST') {
+    const merchant = await requireMerchant(ctx, req);
+    const inv = await getInvoiceRow(ctx, decodeURIComponent(match[1]));
+    if (!inv || inv.merchant_id !== merchant.id) throw err(404, 'Invoice not found.');
+    if (!['pending', 'test_pending'].includes(inv.status)) {
+      throw bad(`Invoice is ${inv.status}; only a pending invoice can be cancelled.`);
+    }
+    await ctx.db.prepare("UPDATE crypto_invoices SET status='cancelled' WHERE id=?").bind(inv.id).run();
+    return json(ctx, req, 200, zpayInvoiceOut(ctx, await getInvoiceRow(ctx, inv.id)));
   }
   match = p.match(/^\/api\/zpay\/invoices\/([^/]+)$/);
   if (match && m === 'GET') {

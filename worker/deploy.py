@@ -181,6 +181,25 @@ def main():
                              "errors": r.get("errors")}
     if not r.get("success"):
         print(json.dumps(out, indent=2)); return 3
+    # 0009 zpay payouts: table idempotent; ALTERs only if payout_network missing
+    s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query",
+                {"sql": "PRAGMA table_info(zpay_merchants)"})
+    cols = []
+    try:
+        cols = [row.get("name") for row in r["result"][0]["results"]]
+    except Exception:
+        pass
+    if "payout_network" in cols:
+        # still ensure payout table exists (idempotent part only)
+        sql9 = open(os.path.join(HERE, "migrations", "0009_zpay_payouts.sql")).read().split("ALTER TABLE")[0]
+        s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query", {"sql": sql9})
+        out["d1_schema_0009"] = {"status": s, "success": r.get("success"), "errors": r.get("errors")}
+    else:
+        sql9 = open(os.path.join(HERE, "migrations", "0009_zpay_payouts.sql")).read()
+        s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query", {"sql": sql9})
+        out["d1_schema_0009"] = {"status": s, "success": r.get("success"), "errors": r.get("errors")}
+        if not r.get("success"):
+            print(json.dumps(out, indent=2)); return 3
     # upload script
     code = open(os.path.join(HERE, "src", "index.js"), "rb").read()
     metadata = {"main_module": "index.js", "compatibility_date": "2025-01-01",

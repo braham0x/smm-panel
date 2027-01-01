@@ -790,7 +790,7 @@
       </section>
       <section id="zpay-business">
         <div class="sec-head"><div><h2>ZPay for Business</h2><p class="note">Accept USDT payments on your site or bot. Manual onboarding.</p></div><span class="badge">Beta</span></div>
-        <p class="note">Your customers pay USDT on BEP-20, Polygon or Solana. ZPay watches the chain, confirms payment, and sends your server a signed webhook. Fee: 1% per paid invoice (min $0.10). Settlement manual in beta.</p>
+        <p class="note">Your customers pay USDT on BEP-20, Polygon or Solana. ZPay watches the chain, confirms payment, and sends your server a signed webhook. Fee: 1% per paid invoice (min $0.10 — so $20 invoice = $0.20 fee, you keep $19.80). Settlement manual in beta, payout minimum $5. Test mode included: simulate a paid invoice + webhook before going live, no real money.</p>
         <div class="acct-grid">
           <article class="card cat-card"><h3>1. Create invoice</h3><p>POST /api/zpay/invoices with your API key, amount + your order reference.</p></article>
           <article class="card cat-card"><h3>2. Customer pays</h3><p>Exact USDT amount to the address we return, on the network you chose.</p></article>
@@ -803,19 +803,47 @@
             <input class="f-input" id="zpBusiness" type="text" placeholder="Your shop / site" /></div>
             <div><label class="f-label" for="zpEmail">Email</label>
             <input class="f-input" id="zpEmail" type="email" placeholder="you@business.com" /></div>
+            <div class="full"><label class="f-label" for="zpWebsite">Website / bot link (https, optional)</label>
+            <input class="f-input" id="zpWebsite" type="url" placeholder="https://yoursite.com" /></div>
+            <div class="full"><label class="f-label" for="zpUseCase">What will you sell?</label>
+            <input class="f-input" id="zpUseCase" type="text" placeholder="e.g. digital goods, subscriptions" /></div>
             <div class="full"><label class="f-label" for="zpWebhook">Webhook URL (https, optional)</label>
             <input class="f-input" id="zpWebhook" type="url" placeholder="https://yoursite.com/zpay-webhook" /></div>
+            <div><label class="f-label" for="zpPayoutNetwork">Payout network</label>
+            <select class="f-input" id="zpPayoutNetwork"><option value="bep20">BEP-20 (BSC)</option><option value="polygon">Polygon</option><option value="solana">Solana</option></select></div>
+            <div><label class="f-label" for="zpPayoutAddress">Payout USDT address</label>
+            <input class="f-input" id="zpPayoutAddress" type="text" placeholder="Address on the network above" /></div>
           </div>
           <button class="btn btn-primary place-btn" id="zpApplyBtn" type="button">Apply</button>
           <p id="zpApplyStatus" aria-live="polite"></p>
-          <details><summary>API docs</summary><pre style="white-space:pre-wrap">POST /api/zpay/invoices
-Authorization: Bearer zp_live_...
+          <details><summary>API docs</summary><pre style="white-space:pre-wrap">Base: https://api.zorvahub.org
+Auth: Authorization: Bearer zp_live_... (shown once at approval)
+
+POST /api/zpay/invoices
 {"amountUsd": 20, "network": "bep20", "reference": "order-123"}
+Networks: bep20 | polygon | solana. Reference = your order id (idempotent).
+Customer pays the exact amountUsdt returned, on that network only.
 
-GET /api/zpay/invoices/:id
-GET /api/zpay/balance
+Test first (no real money):
+POST /api/zpay/invoices  {"amountUsd":20,"network":"bep20","reference":"test-1","test":true}
+POST /api/zpay/invoices/:id/simulate-paid   -> signed invoice.paid webhook, test:true
+POST /api/zpay/webhooks/test                -> signed webhook.test ping
 
-Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></details>
+GET  /api/zpay/me                 profile, fee, payout address
+PATCH /api/zpay/me                update webhookUrl / payoutNetwork / payoutAddress
+GET  /api/zpay/invoices           list      GET /api/zpay/invoices/:id
+POST /api/zpay/invoices/:id/cancel
+GET  /api/zpay/balance            gross, fees, net, available, paid out
+POST /api/zpay/payouts            {"amountUsd": 10, "reference": "po-1"} (min $5)
+GET  /api/zpay/payouts
+POST /api/zpay/keys/rotate        new API key, old dies immediately
+POST /api/zpay/webhook-secret/rotate
+GET  /api/zpay/webhooks/deliveries
+POST /api/zpay/webhooks/deliveries/:id/redeliver
+
+Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;HMAC-SHA256(webhookSecret, rawBody)&gt;
+Verify on the raw body, then check invoice.reference + status=paid. Retried up to 8 times.
+Fee: 1% min $0.10. Settlement manual in beta; payout paid to your address after review.</pre></details>
         </div>
       </section>
       <section id="resellers">
@@ -2508,7 +2536,11 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ businessName: document.getElementById("zpBusiness").value,
             email: document.getElementById("zpEmail").value,
-            webhookUrl: document.getElementById("zpWebhook").value }) })
+            website: document.getElementById("zpWebsite").value,
+            useCase: document.getElementById("zpUseCase").value,
+            webhookUrl: document.getElementById("zpWebhook").value,
+            payoutNetwork: document.getElementById("zpPayoutNetwork").value,
+            payoutAddress: document.getElementById("zpPayoutAddress").value }) })
           .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
           .then(function (x) { status.textContent = x.ok ? x.d.message : (x.d.error || "Failed. Try again."); })
           .catch(function () { status.textContent = "Network error. Try again."; })

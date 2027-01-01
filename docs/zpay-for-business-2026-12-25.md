@@ -21,3 +21,25 @@ Manual in MVP: net balance tracked in `/api/zpay/balance`, Braham pays out to me
 - Custody: Zorva holds merchant funds until payout — trust + accounting discipline required; keep merchant ledger separate (done: merchant_id on invoices, never credits Zorva wallets).
 - KYC/AML, prohibited businesses, refund policy: define before public launch. Manual onboarding controls this in beta.
 - Dashboard: merchant self-serve login, key rotation, payout requests, test mode keys.
+
+## Update 2027-01-01 — settlement ledger, test mode, self-serve
+- Payout ledger (`zpay_payouts`, migration 0009): merchant requests payout
+  (min $5, idempotent reference, address validated per network), balance
+  available = net − requested − paid out (overdraw blocked), admin marks
+  paid with tx hash or rejects (amount returns to available). Telegram
+  alert on every payout request. Admin UI: merchant queue with
+  approve/reject/suspend/reactivate/rotate-key + payout queue mark-paid.
+- Test mode: invoice `test:true` → `test_pending`, `simulate-paid` fires the
+  real signed `invoice.paid` webhook flagged `test:true`; never matches a
+  chain transfer, never touches balance. `POST /api/zpay/webhooks/test` ping.
+- Self-serve: `GET/PATCH /api/zpay/me`, API-key + webhook-secret rotation,
+  webhook delivery log + redeliver, invoice cancel (cancelled/test invoices
+  can no longer match a real transfer).
+- Onboarding now collects website, use case, payout network + address
+  (validated). Approve only from pending.
+- Merchant docs/examples repo: https://github.com/braham0x/zpay (private).
+  Live code stays in this repo — ZPay shares the Zorva USDT watcher/wallet
+  infrastructure; renaming/splitting the worker now would risk Zorva.
+- Still beta/manual: onboarding approval, settlement payout, shared
+  receiving addresses. Next: merchant dashboard login, hosted checkout,
+  fresh address per invoice, automated payout, refunds.
