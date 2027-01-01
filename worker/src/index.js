@@ -570,15 +570,21 @@ function parseBillstackAccount(data) {
 }
 const BILLSTACK_BANK_NAMES = { '9PSB': '9PSB Bank', SAFEHAVEN: 'Safehaven MFB',
   PROVIDUS: 'Providus Bank', PALMPAY: 'PalmPay Bank' };
-async function createBillstackAccount(ctx, user, firstName, lastName, phone) {
+async function createBillstackAccount(ctx, user, firstName, lastName, phone, identity) {
   const merchantReference = 'ZRV-BS-' + user.customerId;
   let lastErr = null;
-  for (const bank of ctx.c.billstackBanks) {
+  // PALMPAY bank requires customer BVN/NIN (docs.billstack.co/create-account);
+  // PalmPay->PalmPay avoids PalmPay's fraud flag on tier-0 9PSB/Safehaven
+  // accounts (2027-01-01). Identity is passed through, never stored/logged.
+  const banks = identity ? ['PALMPAY', ...ctx.c.billstackBanks] : ctx.c.billstackBanks;
+  for (const bank of banks) {
     try {
       const created = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
         ctx.c.billstackSecret, 'POST', '/thirdparty/generateVirtualAccount/',
         { reference: merchantReference, email: user.email, phone, firstName,
-          lastName, bank });
+          lastName, bank,
+          ...(bank === 'PALMPAY' && identity
+            ? { idType: identity.idType, idNumber: identity.idNumber } : {}) });
       const va = parseBillstackAccount(created);
       if (!va.accountNumber) throw err(502, 'BillStack did not return an account number.');
       if (!va.bankName || BILLSTACK_BANK_NAMES[String(va.bankName).toUpperCase()]) {
@@ -624,6 +630,10 @@ async function handleBillstackAccount(ctx, req) {
     "SELECT * FROM gateway_accounts WHERE customer_id=? AND gateway='billstack'")
     .bind(user.customerId).first();
   const idn = deriveBillstackIdentity(ctx, user, body);
+  const idType = ['nin', 'bvn'].includes(String(body.idType || '').toLowerCase())
+    ? String(body.idType).toLowerCase() : null;
+  const idNumber = String(body.idNumber || '').replace(/\D/g, '');
+  const identity = idType && idNumber.length === 11 ? { idType, idNumber } : null;
   const showExisting = () => json(ctx, req, 200, { customerId: user.customerId, existing: true,
     virtualAccount: { accountNumber: existing.account_number,
       accountName: existing.account_name, bankName: existing.bank_name },
@@ -632,9 +642,10 @@ async function handleBillstackAccount(ctx, req) {
   if (existing && existing.account_number) {
     // Upgrade legacy 9PSB (sender apps flag them) automatically, no form.
     const is9psb = /9psb/i.test(String(existing.bank_name || ''));
-    if (!is9psb || ctx.c.billstackBanks[0] === '9PSB') return showExisting();
+    const wantPalmpay = identity && !/palmpay/i.test(String(existing.bank_name || ''));
+    if ((!is9psb && !wantPalmpay) || ctx.c.billstackBanks[0] === '9PSB') return showExisting();
     try {
-      const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone);
+      const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone, identity);
       if (va.accountNumber !== existing.account_number) {
         return json(ctx, req, 200, { customerId: user.customerId, existing: false,
           upgraded: true, virtualAccount: va,
@@ -651,7 +662,7 @@ async function handleBillstackAccount(ctx, req) {
     return showExisting();
   }
   try {
-    const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone);
+    const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone, identity);
     return json(ctx, req, 201, { customerId: user.customerId, existing: false,
       virtualAccount: va,
       feeNgn: ctx.c.billstackFeeKobo / 100,
