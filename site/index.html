@@ -996,8 +996,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             </div>
           </div>
           <div class="panel">
-            <h3>Add funds</h3>
-            <label class="f-label" for="fundAmount" style="margin-top:0">Credits</label>
+            <h3>Bank transfer — BillStack (₦)</h3>
+            <p class="note" style="margin-top:0" id="billstackSub">Your own account number · 1 credit = ₦1 · minimum 100 credits</p>
+            <label class="f-label" for="fundAmount" style="margin-top:0">Credits (₦)</label>
             <input class="f-input" id="fundAmount" type="number" inputmode="numeric" min="100" step="100" value="100" />
             <div class="preset-row" aria-label="Quick amounts">
               <button class="preset" type="button" data-amt="100">100</button>
@@ -1007,26 +1008,29 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
               <button class="preset" type="button" data-amt="10000">10,000</button>
               <button class="preset" type="button" data-amt="25000">25,000</button>
             </div>
-            <label class="f-label">Pay with</label>
-            <div class="pay-options fund-options" role="radiogroup" aria-label="Funding method">
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="billstack" checked />
-                <span class="box"><span class="t">Bank transfer — BillStack</span><span class="s" id="billstackSub">Your own account number · ₦</span></span></label>
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="crypto" />
-                <span class="box"><span class="t">ZPay — USDT</span><span class="s">BEP-20 · Polygon · Solana</span></span></label>
-            </div>
-            <div class="zpay-panel" id="zpayPanel">
-              <h4>ZPay — USDT</h4>
-              <p class="sub">Pick your network.</p>
-              <div class="pay-options network-options" role="radiogroup" aria-label="ZPay network">
-                <label class="pay-opt"><input type="radio" name="zpaynetwork" value="bep20" checked /><span class="box"><span class="t">BEP-20</span></span></label>
-                <label class="pay-opt"><input type="radio" name="zpaynetwork" value="polygon" /><span class="box"><span class="t">Polygon</span></span></label>
-                <label class="pay-opt"><input type="radio" name="zpaynetwork" value="solana" /><span class="box"><span class="t">Solana</span></span></label>
-              </div>
-              <div class="zpay-warn">Tap <b>Add funds</b> below ↓<br />Then copy the big address. Send the exact amount.</div>
-              <p class="verify-line">✓ Verify token only — <span id="zpayContractLabel">USDT · BEP-20 (BNB Smart Chain)</span>: <code id="zpayContract">0x55d398326f99059fF775485246999027B3197955</code> <span class="dont">✕ Don't send here</span></p>
-            </div>
             <div class="pay-detail" id="fundDetail"></div>
-            <button class="btn btn-primary place-btn" id="fundBtn" type="button">Add funds</button>
+            <button class="btn btn-primary place-btn" id="fundBtn" type="button">Get my account number</button>
+          </div>
+          <div class="panel">
+            <h3>ZPay — USDT ($)</h3>
+            <p class="note" style="margin-top:0">Pay in dollars with USDT · minimum $1 · BEP-20 · Polygon · Solana</p>
+            <label class="f-label" for="zpayAmount" style="margin-top:0">Amount (USD)</label>
+            <input class="f-input" id="zpayAmount" type="number" inputmode="decimal" min="1" step="0.5" value="5" />
+            <div class="preset-row" aria-label="Quick dollar amounts">
+              <button class="preset" type="button" data-usd="1">$1</button>
+              <button class="preset" type="button" data-usd="5">$5</button>
+              <button class="preset" type="button" data-usd="10">$10</button>
+              <button class="preset" type="button" data-usd="25">$25</button>
+            </div>
+            <div class="pay-detail" id="zpayDetail"></div>
+            <label class="f-label">Network</label>
+            <div class="pay-options network-options" role="radiogroup" aria-label="ZPay network">
+              <label class="pay-opt"><input type="radio" name="zpaynetwork" value="bep20" checked /><span class="box"><span class="t">BEP-20</span></span></label>
+              <label class="pay-opt"><input type="radio" name="zpaynetwork" value="polygon" /><span class="box"><span class="t">Polygon</span></span></label>
+              <label class="pay-opt"><input type="radio" name="zpaynetwork" value="solana" /><span class="box"><span class="t">Solana</span></span></label>
+            </div>
+            <p class="verify-line">✓ Verify token only — <span id="zpayContractLabel">USDT · BEP-20 (BNB Smart Chain)</span>: <code id="zpayContract">0x55d398326f99059fF775485246999027B3197955</code> <span class="dont">✕ Don't send here</span></p>
+            <button class="btn btn-primary place-btn" id="zpayBtn" type="button">Pay with ZPay — USDT</button>
             <div class="zpay-invoice" id="zpayInvoice" aria-live="polite"></div>
             <div class="summary-box" id="fundSummaryBox">
               <label class="f-label" for="fundSummary">Payment details</label>
@@ -1735,9 +1739,11 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         var el = document.querySelector('input[name="zpaynetwork"]:checked');
         return el && ZPAY_NETWORKS[el.value] ? el.value : "bep20";
       }
-      function fundMethod() {
-        var el = document.querySelector('input[name="fundmethod"]:checked');
-        return el ? el.value : "billstack";
+      function fundMethod() { return "billstack"; }
+      var zpayRate = 1500; // credits per $1, refreshed from /api/health
+      function zpayAmountUsd() {
+        var v = parseFloat(document.getElementById("zpayAmount").value);
+        return isNaN(v) || v < 0 ? 0 : Math.round(v * 100) / 100;
       }
       function fundAmount() {
         var v = parseInt(document.getElementById("fundAmount").value, 10);
@@ -1746,10 +1752,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function renderWallet() {
         var balEl = document.getElementById("walletBalance");
         if (balEl) balEl.textContent = currentUser ? credits(walletBalance) : "— credits";
-        var method = fundMethod();
         var amt = fundAmount();
-        var zp = document.getElementById("zpayPanel");
-        if (zp) zp.classList.toggle("show", method === "crypto");
         var net = ZPAY_NETWORKS[zpayNetwork()];
         var contractEl = document.getElementById("zpayContract");
         if (contractEl) contractEl.textContent = net.contract;
@@ -1759,9 +1762,19 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         var fd = document.getElementById("fundDetail");
         if (fd) {
           fd.innerHTML =
-            '<div class="row"><span>Method</span><b>' + FUND_LABELS[method] + "</b></div>" +
-            (method === "crypto" ? '<div class="row"><span>Network</span><b>' + net.label + "</b></div>" : "") +
+            '<div class="row"><span>Method</span><b>' + FUND_LABELS.billstack + "</b></div>" +
+            '<div class="row"><span>You pay</span><b>₦' + Number(amt).toLocaleString("en-NG") + "</b></div>" +
             '<div class="row"><span>Credits</span><b>' + credits(amt) + "</b></div>";
+        }
+        var zd = document.getElementById("zpayDetail");
+        if (zd) {
+          var usd = zpayAmountUsd();
+          zd.innerHTML =
+            '<div class="row"><span>Method</span><b>' + FUND_LABELS.crypto + "</b></div>" +
+            '<div class="row"><span>Network</span><b>' + net.label + "</b></div>" +
+            '<div class="row"><span>You pay</span><b>$' + usd.toFixed(2) + " USDT</b></div>" +
+            '<div class="row"><span>You receive</span><b>' + credits(usd * zpayRate) + "</b></div>" +
+            '<div class="row"><span>Rate</span><b>$1 = ' + Number(zpayRate).toLocaleString("en-US") + " credits</b></div>";
         }
         var pd = document.getElementById("payDetail");
         if (pd) {
@@ -1777,16 +1790,20 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
                 : "");
         }
       }
-      Array.prototype.forEach.call(document.querySelectorAll('input[name="fundmethod"]'), function (r) {
-        r.addEventListener("change", renderWallet);
-      });
       Array.prototype.forEach.call(document.querySelectorAll('input[name="zpaynetwork"]'), function (r) {
         r.addEventListener("change", renderWallet);
       });
       document.getElementById("fundAmount").addEventListener("input", renderWallet);
-      Array.prototype.forEach.call(document.querySelectorAll(".preset"), function (b) {
+      document.getElementById("zpayAmount").addEventListener("input", renderWallet);
+      Array.prototype.forEach.call(document.querySelectorAll(".preset[data-amt]"), function (b) {
         b.addEventListener("click", function () {
           document.getElementById("fundAmount").value = b.getAttribute("data-amt");
+          renderWallet();
+        });
+      });
+      Array.prototype.forEach.call(document.querySelectorAll(".preset[data-usd]"), function (b) {
+        b.addEventListener("click", function () {
+          document.getElementById("zpayAmount").value = b.getAttribute("data-usd");
           renderWallet();
         });
       });
@@ -1837,7 +1854,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             '<button class="btn btn-ghost zpay-copy-amount" type="button" data-zpay-copy="amount"' + (dead ? " disabled" : "") + ">" + COPY_ICON + "Copy Amount</button>" +
           "</div></div>" +
           (i.status === "paid" ? '<div class="inv-done">✓ Paid — ' + credits(i.creditNgn) + " added</div>" : "") +
-          (dead ? '<div class="inv-done expired">✕ Expired — tap Add funds again</div>' : "") +
+          (dead ? '<div class="inv-done expired">✕ Expired — tap Pay with ZPay again</div>' : "") +
           '<div class="inv-meta">' +
             "<span>+" + credits(i.creditNgn) + "</span>" +
             "<span>Expires " + esc(new Date(i.expiresAt).toLocaleString()) + "</span>" +
@@ -1872,15 +1889,14 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function renderFundState() {
         var bs = document.getElementById("billstackSub");
         if (bs) bs.textContent = billstackConfigured === false
-          ? "Coming soon — use USDT for now" : "Your own account number · ₦";
+          ? "Coming soon — use ZPay USDT below" : "Your own account number · 1 credit = ₦1 · minimum 100 credits";
         var btn = document.getElementById("fundBtn");
-        if (btn && fundMethod() === "billstack") {
-          btn.textContent = billstackConfigured === false ? "BillStack coming soon" : "Get my account number";
-        } else if (btn) btn.textContent = "Add funds";
+        if (btn) btn.textContent = billstackConfigured === false ? "BillStack coming soon" : "Get my account number";
       }
       if (AUTO_MODE) {
         apiFetch("/api/health").then(function (h) {
           billstackConfigured = !!(h && h.billstack && h.billstack.configured);
+          if (h && h.zpay && h.zpay.creditsPerUsd) zpayRate = Number(h.zpay.creditsPerUsd) || zpayRate;
           renderFundState(); renderWallet();
         }).catch(function () {});
       }
@@ -2002,17 +2018,19 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         var amt = fundAmount();
         if (amt < 100) { toast("Minimum 100 credits"); document.getElementById("fundAmount").focus(); return; }
         if (!requireLogin("add funds")) return;
-        var method = fundMethod();
-        var btn = document.getElementById("fundBtn");
+        if (billstackConfigured === false) { toast("BillStack is coming soon — use ZPay USDT below"); return; }
+        openPayPage(amt);
+      });
+      document.getElementById("zpayBtn").addEventListener("click", function () {
+        var usd = zpayAmountUsd();
+        if (usd < 1) { toast("ZPay minimum is $1"); document.getElementById("zpayAmount").focus(); return; }
+        if (!requireLogin("add funds")) return;
+        var btn = document.getElementById("zpayBtn");
         btn.disabled = true;
         var done = function () { btn.disabled = false; };
-        if (method === "billstack") {
-          done();
-          if (billstackConfigured === false) { toast("BillStack is coming soon — use ZPay USDT for now"); return; }
-          openPayPage(amt);
-        } else {
+        {
           var net = zpayNetwork();
-          apiFetch("/api/wallet/fund/crypto", { method: "POST", body: JSON.stringify({ amountNgn: amt, network: net }) })
+          apiFetch("/api/wallet/fund/crypto", { method: "POST", body: JSON.stringify({ amountUsd: usd, network: net }) })
             .then(function (inv) {
               done();
               var show = function (i, first) { showZpayInvoice(i, first); };

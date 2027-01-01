@@ -897,7 +897,7 @@ async function createCryptoInvoice(ctx, { customerId, email, amountUsd, amountNg
     baseUsd = Math.round((ngn / ctx.c.usdNgnRate) * 100) / 100;
     creditKobo = Math.round(ngn * 100);
   } else throw bad('amountUsd (or amountNgn) is required.');
-  if (baseUsd < 1 || baseUsd > 10000) throw bad('Crypto fund amount must be between $1 and $10,000.');
+  if (baseUsd < 1 || baseUsd > 10000) throw bad('ZPay amount must be between $1 and $10,000.');
   const t = ctx.now();
   await ctx.db.prepare("UPDATE crypto_invoices SET status='expired' WHERE status='pending' AND expires_at_ms<?").bind(t).run();
   const pending = await ctx.db.prepare(
@@ -2515,7 +2515,8 @@ async function route(ctx, req) {
       telegramAlerts: { configured: Boolean(ctx.c.telegramToken && ctx.c.telegramChat) },
       virtualNumbers: { configured: vnConfigured(ctx),
         grizzly: Boolean(ctx.c.grizzlyApiKey), fivesim: fivesimConfigured(ctx) },
-      zpay: { configured: true, feeBps: 100, networks: ['bep20','polygon','solana'] },
+      zpay: { configured: true, feeBps: 100, networks: ['bep20','polygon','solana'],
+        minUsd: 1, creditsPerUsd: ctx.c.usdNgnRate },
       supplierBalances: { alertsEnabled: ctx.c.balAlertsEnabled,
         pollMinutes: ctx.c.balPollMin, dailySummaryWat: '08:00',
         thresholds: { smmgenUsd: ctx.c.balAlertSmmgen, grizzlyUsd: ctx.c.balAlertGrizzly,

@@ -322,6 +322,16 @@ await test('supplier balance admin only', async () => {
   const r = await call('GET', '/api/balance', { headers: { Authorization: 'Bearer admin-token-1234567890' } });
   assert.equal(r.status, 200); assert.equal(supplierBalanceCalls, 1);
 });
+await test('zpay minimum $1 and health rate', async () => {
+  const low = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 0.5, network: 'bep20' } });
+  assert.equal(low.status, 400);
+  const one = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 1, network: 'bep20' } });
+  assert.equal(one.status, 201);
+  assert.equal(one.data.creditNgn, 1500);
+  const h = await call('GET', '/api/health');
+  assert.equal(h.data.zpay.minUsd, 1);
+  assert.equal(h.data.zpay.creditsPerUsd, 1500);
+});
 await test('crypto invoice + cron poll credits after confirmations, replay safe', async () => {
   const inv = await call('POST', '/api/wallet/fund/crypto', { token, body: { amountUsd: 10, network: 'bep20' } });
   assert.equal(inv.status, 201);
