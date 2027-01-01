@@ -24,7 +24,7 @@ button{background:#16a34a;border:0;font-weight:700;cursor:pointer}#err{color:#f8
 <h2>Newest users</h2><div id="users"></div>
 </div>
 <script>
-const API='https://zorva-api.abrahamomogunloye.workers.dev';
+const API='https://api.zorvahub.org';
 const cr=k=>Math.round((k||0)/100).toLocaleString()+' credits';
 const usd=m=>'$'+((m||0)/1000).toFixed(2);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));

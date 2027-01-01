@@ -192,7 +192,7 @@ async function mockFetch(url, init = {}) {
     const params = new URLSearchParams(init.body);
     assert.equal(params.get('grant_type'), 'authorization_code');
     assert.equal(params.get('redirect_uri'),
-      'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/callback');
+      'https://api.zorvahub.org/api/auth/google/callback');
     assert.ok(params.get('code_verifier'));
     return reply({ id_token: await makeGoogleIdToken(), access_token: 'mock' });
   }
@@ -343,7 +343,7 @@ await test('support ticket FAQ + lookup privacy + admin reply', async () => {
   assert.equal(patch.data.status, 'answered');
 });
 const raw = (path, headers = {}) =>
-  app.fetch(new Request('https://zorva-api.abrahamomogunloye.workers.dev' + path, { headers }));
+  app.fetch(new Request('https://api.zorvahub.org' + path, { headers }));
 async function googleStart() {
   const r = await raw('/api/auth/google/start');
   assert.equal(r.status, 302);
@@ -359,8 +359,8 @@ await test('google start redirects to consent with PKCE + state cookie', async (
   assert.equal(loc.origin + loc.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
   assert.equal(loc.searchParams.get('client_id'), 'google-client-id');
   assert.equal(loc.searchParams.get('redirect_uri'),
-    'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/callback');
-  assert.equal(loc.searchParams.get('scope'), 'openid email profile');
+    'https://api.zorvahub.org/api/auth/google/callback');
+  assert.equal(loc.searchParams.get('scope'), 'openid email');
   assert.equal(loc.searchParams.get('code_challenge_method'), 'S256');
   assert.ok(loc.searchParams.get('code_challenge'));
   assert.match(cookie, /^zorva_oauth_state=[0-9a-f]{64}$/);
@@ -417,7 +417,7 @@ await test('google callback rejects bad cookie, unverified email, wrong audience
 await test('google unconfigured redirects with google_unavailable', async () => {
   const bare = createHandler({ DB: fakeD1() }, { fetchImpl: mockFetch });
   const r = await bare.fetch(new Request(
-    'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/start'));
+    'https://api.zorvahub.org/api/auth/google/start'));
   assert.equal(r.status, 302);
   assert.match(r.headers.get('location'), /zorvahub\.org\/#login\?error=google_unavailable$/);
 });

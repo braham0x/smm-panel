@@ -80,7 +80,7 @@ function cfg(env) {
     googleClientId: String(env.GOOGLE_CLIENT_ID || '').trim(),
     googleClientSecret: String(env.GOOGLE_CLIENT_SECRET || '').trim(),
     googleRedirectUri: env.GOOGLE_REDIRECT_URI ||
-      'https://zorva-api.abrahamomogunloye.workers.dev/api/auth/google/callback',
+      'https://api.zorvahub.org/api/auth/google/callback',
     siteUrl: (env.SITE_URL || 'https://zorvahub.org').replace(/\/+$/, ''),
     telegramToken: env.TELEGRAM_BOT_TOKEN || '', telegramChat: env.TELEGRAM_CHAT_ID || '',
     grizzlyApiKey: String(env.GRIZZLY_API_KEY || '').trim(),
@@ -1280,7 +1280,7 @@ async function handleGoogleStart(ctx, req) {
   const auth = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   auth.search = new URLSearchParams({
     client_id: ctx.c.googleClientId, redirect_uri: ctx.c.googleRedirectUri,
-    response_type: 'code', scope: 'openid email profile', state, nonce,
+    response_type: 'code', scope: 'openid email', state, nonce,
     code_challenge: challenge, code_challenge_method: 'S256',
     prompt: 'select_account' }).toString();
   return new Response(null, { status: 302, headers: { ...corsHeaders(ctx, req),

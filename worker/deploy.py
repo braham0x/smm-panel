@@ -37,6 +37,10 @@ VARS = {
     "BALANCE_ALERT_FIVESIM": "1", "BALANCE_POLL_MINUTES": "60",
     # BillStack public key (safe; secret is a Worker secret, Braham adds it).
     "BILLSTACK_PUBLIC_KEY": "Bill_Stack-PUB-KEY-53dbe8e9929e13840cb31c21846b65e3",
+    # Google consent shows the redirect domain; keep it on zorvahub.org,
+    # never the workers.dev subdomain (contains Braham's personal name).
+    # This exact URI must be registered in Google Cloud Console OAuth client.
+    "GOOGLE_REDIRECT_URI": "https://api.zorvahub.org/api/auth/google/callback",
 }
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
