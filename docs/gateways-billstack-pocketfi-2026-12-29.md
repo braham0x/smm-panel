@@ -11,12 +11,15 @@ Add Funds shows "Coming soon" until secrets are set. No signup/spend done.
   BILLSTACK_BANK = 9PSB (default) / SAFEHAVEN / PROVIDUS / PALMPAY.
 - Public key received from Braham 2027-01-01 and wired as plain var
   BILLSTACK_PUBLIC_KEY (wrangler.toml + deploy.py VARS + cfg), deployed;
-  health shows billstack {configured:false, publicKeySet:true} until the
-  secret is added. Remaining: Braham adds BILLSTACK_SECRET_KEY secret in
-  Cloudflare, sets webhook URL in BillStack dashboard, then ₦100 test
+  health shows billstack {configured:true, publicKeySet:true} after Braham
+  added BILLSTACK_SECRET_KEY secret 2027-01-01. BillStack rejected the
+  workers.dev webhook (must be on zorvahub.org/subdomain), so custom
+  domain api.zorvahub.org was attached to zorva-api 2027-01-01 and
+  https://api.zorvahub.org/api/health verified live. Remaining: Braham
+  pastes webhook URL below in BillStack dashboard, then ₦100 test
   (create account, transfer, confirm credit + account-name display).
 - Webhook URL to set in BillStack dashboard:
-  https://zorva-api.abrahamomogunloye.workers.dev/api/payments/billstack/webhook
+  https://api.zorvahub.org/api/payments/billstack/webhook
 - Flow: user taps "Get my account number" → POST /reserved-accounts
   {reference: ZRV-BS-<customerId>, email, bank} → account stored in
   gateway_accounts. Transfer any amount; signed PAYMENT_NOTIFICATION
@@ -32,7 +35,7 @@ Add Funds shows "Coming soon" until secrets are set. No signup/spend done.
 - Signup: https://pocketfi.ng (business verification; API keys in
   Settings → API Keys, webhooks in Settings → Webhooks)
 - Secrets: POCKETFI_SECRET_KEY + POCKETFI_BUSINESS_ID (both required).
-- Webhook URL: https://zorva-api.abrahamomogunloye.workers.dev/api/payments/pocketfi/webhook
+- Webhook URL: https://api.zorvahub.org/api/payments/pocketfi/webhook
 - Flow: user enters name+phone (PocketFi requires them) → POST
   /checkout/request → redirect to payment_link; pending payment stored.
   Webhook (HTTP_POCKETFI_SIGNATURE HMAC-SHA512 raw body) and return-verify

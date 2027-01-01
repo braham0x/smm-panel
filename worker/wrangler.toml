@@ -3,6 +3,12 @@ main = "src/index.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
 
+# Custom domain (BillStack requires webhook on zorvahub.org/subdomain).
+# Attached live 2027-01-01 via Workers Domains API; keep on redeploy.
+routes = [
+  { pattern = "api.zorvahub.org", custom_domain = true }
+]
+
 # Crypto watcher: poll every minute (free tier cron).
 [triggers]
 crons = ["* * * * *"]
