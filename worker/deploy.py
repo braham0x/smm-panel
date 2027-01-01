@@ -37,6 +37,9 @@ VARS = {
     "BALANCE_ALERT_FIVESIM": "1", "BALANCE_POLL_MINUTES": "60",
     # BillStack public key (safe; secret is a Worker secret, Braham adds it).
     "BILLSTACK_PUBLIC_KEY": "Bill_Stack-PUB-KEY-53dbe8e9929e13840cb31c21846b65e3",
+    # Bank preference: 9PSB last (PalmPay fraud-flagged Braham's 9PSB
+    # account 2027-01-01); PALMPAY needs customer NIN/BVN, excluded.
+    "BILLSTACK_BANK": "PROVIDUS,SAFEHAVEN,9PSB",
     # Google consent shows the redirect domain; keep it on zorvahub.org,
     # never the workers.dev subdomain (contains Braham's personal name).
     # This exact URI must be registered in Google Cloud Console OAuth client.

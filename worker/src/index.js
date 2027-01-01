@@ -71,7 +71,12 @@ function cfg(env) {
     billstackSecret: String(env.BILLSTACK_SECRET_KEY || '').trim(),
     billstackPublicKey: String(env.BILLSTACK_PUBLIC_KEY || '').trim(),
     billstackBase: (env.BILLSTACK_BASE_URL || 'https://api.billstack.co/v2').replace(/\/+$/, ''),
-    billstackBank: String(env.BILLSTACK_BANK || '9PSB').trim(),
+    // Bank preference order (comma list). 9PSB last: PalmPay blocked a
+    // transfer to Braham's 9PSB account 2027-01-01 as "flagged for fraud"
+    // (tier-0/no-KYC virtual accounts get flagged by sender apps).
+    // PALMPAY excluded: requires each customer's NIN/BVN.
+    billstackBanks: String(env.BILLSTACK_BANK || 'PROVIDUS,SAFEHAVEN,9PSB')
+      .split(',').map((x) => x.trim().toUpperCase()).filter(Boolean),
     pocketfiSecret: String(env.POCKETFI_SECRET_KEY || '').trim(),
     pocketfiBusinessId: String(env.POCKETFI_BUSINESS_ID || '').trim(),
     pocketfiBase: (env.POCKETFI_BASE_URL || 'https://api.pocketfi.ng/api/v1').replace(/\/+$/, ''),
@@ -520,6 +525,34 @@ function parseBillstackAccount(data) {
     bankName: a.bank_name || a.bankName || a.bank_id || a.bank || null,
     reference: d.reference || null, merchantReference: d.merchant_reference || null };
 }
+const BILLSTACK_BANK_NAMES = { '9PSB': '9PSB Bank', SAFEHAVEN: 'Safehaven MFB',
+  PROVIDUS: 'Providus Bank', PALMPAY: 'PalmPay Bank' };
+async function createBillstackAccount(ctx, user, firstName, lastName, phone) {
+  const merchantReference = 'ZRV-BS-' + user.customerId;
+  let lastErr = null;
+  for (const bank of ctx.c.billstackBanks) {
+    try {
+      const created = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
+        ctx.c.billstackSecret, 'POST', '/thirdparty/generateVirtualAccount/',
+        { reference: merchantReference, email: user.email, phone, firstName,
+          lastName, bank });
+      const va = parseBillstackAccount(created);
+      if (!va.accountNumber) throw err(502, 'BillStack did not return an account number.');
+      if (!va.bankName || BILLSTACK_BANK_NAMES[String(va.bankName).toUpperCase()]) {
+        va.bankName = BILLSTACK_BANK_NAMES[bank] || bank;
+      }
+      await ctx.db.prepare(`INSERT INTO gateway_accounts(customer_id,gateway,account_number,
+          bank_name,account_name,merchant_reference,created_at) VALUES(?,'billstack',?,?,?,?,?)
+        ON CONFLICT(customer_id,gateway) DO UPDATE SET account_number=excluded.account_number,
+          bank_name=excluded.bank_name, account_name=excluded.account_name,
+          merchant_reference=excluded.merchant_reference`)
+        .bind(user.customerId, va.accountNumber, va.bankName, va.accountName,
+          merchantReference, nowIso()).run();
+      return va;
+    } catch (e) { lastErr = e; } // bank not enabled for merchant etc: try next
+  }
+  throw lastErr || err(502, 'BillStack account creation failed.');
+}
 async function handleBillstackAccount(ctx, req) {
   await rateLimit(ctx, req, 'fund', 30);
   const user = await requireUser(ctx, req);
@@ -530,35 +563,42 @@ async function handleBillstackAccount(ctx, req) {
   const existing = await ctx.db.prepare(
     "SELECT * FROM gateway_accounts WHERE customer_id=? AND gateway='billstack'")
     .bind(user.customerId).first();
-  if (existing && existing.account_number) {
-    return json(ctx, req, 200, { customerId: user.customerId, existing: true,
-      virtualAccount: { accountNumber: existing.account_number,
-        accountName: existing.account_name, bankName: existing.bank_name },
-      note: 'Transfer any amount to this account; credits land automatically (1 credit = ₦1).' });
-  }
   const firstName = String(body.firstName || '').trim().slice(0, 100);
   const lastName = String(body.lastName || '').trim().slice(0, 100);
   const phone = String(body.phone || '').replace(/[^\d+]/g, '').slice(0, 20);
-  if (!firstName || !lastName || phone.replace(/\D/g, '').length < 10) {
+  const hasIdentity = firstName && lastName && phone.replace(/\D/g, '').length >= 10;
+  if (existing && existing.account_number) {
+    // Upgrade a legacy 9PSB account (sender apps flag them) to the
+    // preferred bank when the customer resubmits name/phone. Same
+    // merchant reference: BillStack allows one account per bank per
+    // customer, and the webhook credits by reference either way.
+    const is9psb = /9psb/i.test(String(existing.bank_name || ''));
+    if (!is9psb || !hasIdentity || ctx.c.billstackBanks[0] === '9PSB') {
+      return json(ctx, req, 200, { customerId: user.customerId, existing: true,
+        virtualAccount: { accountNumber: existing.account_number,
+          accountName: existing.account_name, bankName: existing.bank_name },
+        note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
+    }
+    try {
+      const va = await createBillstackAccount(ctx, user, firstName, lastName, phone);
+      if (va.accountNumber !== existing.account_number) {
+        return json(ctx, req, 200, { customerId: user.customerId, existing: false,
+          upgraded: true, virtualAccount: va,
+          note: 'New account number — use this one. Credits land automatically (1 credit = \u20a61).' });
+      }
+    } catch { /* keep showing the existing account */ }
+    return json(ctx, req, 200, { customerId: user.customerId, existing: true,
+      virtualAccount: { accountNumber: existing.account_number,
+        accountName: existing.account_name, bankName: existing.bank_name },
+      note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
+  }
+  if (!hasIdentity) {
     throw bad('BillStack needs your first name, last name and phone number for the account.');
   }
-  const merchantReference = 'ZRV-BS-' + user.customerId;
-  const created = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
-    ctx.c.billstackSecret, 'POST', '/thirdparty/generateVirtualAccount/',
-    { reference: merchantReference, email: user.email, phone, firstName,
-      lastName, bank: ctx.c.billstackBank });
-  const va = parseBillstackAccount(created);
-  if (!va.accountNumber) throw err(502, 'BillStack did not return an account number.');
-  await ctx.db.prepare(`INSERT INTO gateway_accounts(customer_id,gateway,account_number,
-      bank_name,account_name,merchant_reference,created_at) VALUES(?,'billstack',?,?,?,?,?)
-    ON CONFLICT(customer_id,gateway) DO UPDATE SET account_number=excluded.account_number,
-      bank_name=excluded.bank_name, account_name=excluded.account_name,
-      merchant_reference=excluded.merchant_reference`)
-    .bind(user.customerId, va.accountNumber, va.bankName, va.accountName,
-      merchantReference, nowIso()).run();
+  const va = await createBillstackAccount(ctx, user, firstName, lastName, phone);
   return json(ctx, req, 201, { customerId: user.customerId, existing: false,
     virtualAccount: va,
-    note: 'Transfer any amount to this account; credits land automatically (1 credit = ₦1).' });
+    note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
 }
 async function handleBillstackWebhook(ctx, req) {
   const raw = await req.text();
@@ -591,9 +631,10 @@ async function handleBillstackWebhook(ctx, req) {
     "SELECT * FROM gateway_accounts WHERE gateway='billstack' AND merchant_reference=?")
     .bind(String(merchantReference)).first();
   if (!acct) return json(ctx, req, 200, { received: true, ignored: 'unknown account' });
-  if (accountNumber && acct.account_number && accountNumber !== acct.account_number) {
-    return json(ctx, req, 200, { received: true, ignored: 'account mismatch' });
-  }
+  // No account_number hard-match: a customer may hold BillStack accounts
+  // at several banks under one merchant reference (e.g. legacy 9PSB +
+  // upgraded Providus); signed webhook + our reference is the proof.
+  void accountNumber;
   const amountKobo = Math.round(Number(data.amount) * 100);
   if (!Number.isInteger(amountKobo) || amountKobo <= 0 ||
       amountKobo > ctx.c.maxFund * 100 * 10) {

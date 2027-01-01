@@ -46,6 +46,9 @@ CRYPTO_INVOICE_EXPIRY_MINUTES = "30"
 BALANCE_ALERTS_ENABLED = "false"
 # BillStack public key (safe to expose; secret stays a Worker secret).
 BILLSTACK_PUBLIC_KEY = "Bill_Stack-PUB-KEY-53dbe8e9929e13840cb31c21846b65e3"
+# Bank preference order; 9PSB last (sender apps fraud-flag tier-0 9PSB
+# virtual accounts — PalmPay blocked Braham's test 2027-01-01).
+BILLSTACK_BANK = "PROVIDUS,SAFEHAVEN,9PSB"
 # Google consent shows the redirect domain; keep on zorvahub.org (workers.dev
 # subdomain contains Braham's personal name). Register this exact URI in the
 # Google Cloud Console OAuth client.

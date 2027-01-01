@@ -8,7 +8,8 @@ Add Funds shows "Coming soon" until secrets are set. No signup/spend done.
 - Signup: https://www.billstack.co/auth/jwt/register (dashboard.billstack.co)
 - Secret to add in Cloudflare Worker zorva-api: BILLSTACK_SECRET_KEY
   (Bill_Stack-SEC-KEY-... from Settings → API Keys). Optional var
-  BILLSTACK_BANK = 9PSB (default) / SAFEHAVEN / PROVIDUS / PALMPAY.
+  BILLSTACK_BANK = PROVIDUS,SAFEHAVEN,9PSB preference order with fallback
+  (PALMPAY excluded: needs each customer's NIN/BVN).
 - Public key received from Braham 2027-01-01 and wired as plain var
   BILLSTACK_PUBLIC_KEY (wrangler.toml + deploy.py VARS + cfg), deployed;
   health shows billstack {configured:true, publicKeySet:true} after Braham
@@ -67,3 +68,19 @@ Migration 0007_gateway_payments.sql applied live via deploy.py.
   Bank transfer virtual account, Card, ZPay USDT. Minimum fund already
   100 credits; default amount changed 2,500 → 100 with 100 preset for
   the ₦100 test.
+
+## 2027-01-01 PalmPay fraud-flag on 9PSB account
+- Braham's test account 6301002260 (9PSB, -Sarah Omogunloye): PalmPay
+  blocked his ₦100 transfer, "account flagged for fraud". No public
+  BillStack-specific reports found; likely sender-app risk scoring of
+  tier-0/no-KYC 9PSB virtual accounts (name mismatch Sarah vs sender
+  may add risk). Not proof BillStack/9PSB is fraudulent.
+- Fix deployed: bank preference PROVIDUS > SAFEHAVEN > 9PSB with
+  automatic fallback if a bank is not enabled for the merchant;
+  existing 9PSB customers auto-upgrade on next "Get my account number"
+  (same merchant reference; webhook credits by signed reference, so
+  payments to either bank account credit). Tests 30/30.
+- Next: Braham refreshes zorvahub.org, taps Get my account number
+  (name/phone still filled), should get Providus (or Safehaven)
+  account, retry ₦100 from PalmPay. If that also flags, try another
+  sender app (OPay/bank) to isolate PalmPay, then BillStack support.

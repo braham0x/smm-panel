@@ -132,13 +132,17 @@ async function mockFetch(url, init = {}) {
     assert.equal(init.headers.Authorization, 'Bearer ' + BILLSTACK_SECRET);
     if (u.endsWith('/v2/thirdparty/generateVirtualAccount/')) {
       const body = JSON.parse(init.body);
-      assert.match(body.reference, /^ZRV-BS-/); assert.equal(body.bank, '9PSB');
+      assert.match(body.reference, /^ZRV-BS-/);
+      assert.ok(['PROVIDUS','SAFEHAVEN','9PSB'].includes(body.bank));
+      if ((globalThis.__bsFailBanks || []).includes(body.bank)) {
+        return reply({ status: false, message: 'bank not enabled' }, 400);
+      }
       assert.equal(body.firstName, 'Test'); assert.equal(body.lastName, 'User');
       assert.equal(body.phone, '09029163518');
       globalThis.__bsInit = body;
       return reply({ status: true, message: 'ok', data: { reference: 'BS-REF-1',
         merchant_reference: body.reference, customer: body.email,
-        account: [{ account_number: '7012345678', account_name: 'Zorva/A', bank_id: '9PSB' }] } });
+        account: [{ account_number: '7012345678', account_name: 'Zorva/A', bank_id: body.bank }] } });
     }
   }
   if (u.includes('api.pocketfi.ng')) {
@@ -748,6 +752,7 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
     { token: tk, body: { firstName: 'Test', lastName: 'User', phone: '09029163518' } });
   assert.equal(acct.status, 201);
   assert.equal(acct.data.virtualAccount.accountNumber, '7012345678');
+  assert.equal(acct.data.virtualAccount.bankName, 'Providus Bank'); // 9PSB last (fraud-flagged)
   const again = await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
   assert.equal(again.data.existing, true);
   const payload = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
@@ -777,6 +782,25 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
       'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig2 }, body: payload2 }));
   assert.equal((await r2.json()).credited, true);
   assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 400000);
+});
+await test('billstack bank fallback: Providus rejected -> Safehaven account', async () => {
+  globalThis.__bsFailBanks = ['PROVIDUS'];
+  try {
+    const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
+    const gc = async (method, path, { body, token } = {}) => {
+      const res = await gapp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+        headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+          ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body) }));
+      return { status: res.status, data: await res.json().catch(() => null) };
+    };
+    const reg = await gc('POST', '/api/auth/register',
+      { body: { email: 'bs2@test.com', password: 'password123' } });
+    const acct = await gc('POST', '/api/payments/billstack/account',
+      { token: reg.data.token, body: { firstName: 'Test', lastName: 'User', phone: '09029163518' } });
+    assert.equal(acct.status, 201);
+    assert.equal(acct.data.virtualAccount.bankName, 'Safehaven MFB');
+  } finally { globalThis.__bsFailBanks = []; }
 });
 await test('pocketfi initialize + webhook/verify credits once, amount mismatch refused, bad sig 401', async () => {
   const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
