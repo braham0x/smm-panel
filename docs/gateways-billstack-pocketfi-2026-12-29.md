@@ -96,3 +96,35 @@ Migration 0007_gateway_payments.sql applied live via deploy.py.
   back button.
 - Deposit page shows only BillStack bank transfer + ZPay USDT.
   Removed: Kora, PocketFi, Card, generic virtual-account options.
+
+## Update 2027-01-01 Safehaven also flagged
+- Braham retry: Safehaven account also blocked as flagged for fraud
+  (Providus apparently not enabled, fallback gave Safehaven). Two banks
+  flagged = merchant-level flag / incomplete KYC-activation / no-BVN-NIN
+  tier-0 virtual accounts scored by sender bank, not bank choice.
+  Placeholder phone + email-derived name may add risk.
+- Next: Braham checks dashboard KYC/verification/settlement status,
+  sends BillStack support message (in chat report), tries one transfer
+  from non-PalmPay app to isolate sender. Do not re-add PocketFi UI
+  without Braham say; PocketFi secrets not configured.
+
+## Update 2027-01-01 webhook root cause: NO signature headers live
+- Smartcash ₦101 (12:26 UTC) + Kuda ₦100 (12:32 UTC) into Safehaven
+  6014849408 landed at BillStack, webhook fired, credits did not reflect.
+  D1 ledger empty, balances 0.
+- Added webhook_events log (migration 0008). Logged retries prove
+  BillStack sends NO x-wiaxy-signature-256/timestamp/legacy headers live,
+  despite docs. Payload otherwise matches parser exactly
+  (merchant_reference, transaction_ref, amount, account.account_number).
+- Fix: signed path unchanged; unsigned accepted only if
+  merchant_reference + account_number match DB AND BillStack
+  getVirtualAccount API confirms same. Bad signature still 401.
+  Stale signed retries accepted (ledger idempotent by transaction_ref).
+- Fallback POST /api/payments/billstack/check (auth): getVirtualAccount,
+  credits any transaction list returned, returns balance. Site
+  "I've sent it" calls it; payment page restores after refresh/return
+  (was blank: payState only set via openPayPage).
+- Other panels (FlashyPanels/Xpiria/VTU): same pattern — dedicated
+  account per customer, any amount, webhook auto-credit, min ₦100,
+  9PSB default no BVN. Mature platforms log/reconcile webhook attempts;
+  now we do too. Fastsmslogs: no public deposit docs found (login-walled).

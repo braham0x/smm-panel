@@ -624,56 +624,156 @@ async function handleBillstackAccount(ctx, req) {
     throw e;
   }
 }
+async function logWebhook(ctx, row) {
+  try {
+    await ctx.db.prepare(`INSERT INTO webhook_events(gateway,outcome,event,reference,
+        merchant_reference,account_number,amount_kobo,detail,created_at)
+      VALUES('billstack',?,?,?,?,?,?,?,?)`)
+      .bind(row.outcome, row.event || null, row.reference || null,
+        row.merchantReference || null, row.accountNumber || null,
+        row.amountKobo ?? null, String(row.detail || '').slice(0, 2000), nowIso()).run();
+  } catch (e) { console.log('webhook log failed', e.message); }
+}
 async function handleBillstackWebhook(ctx, req) {
   const raw = await req.text();
   if (!billstackConfigured(ctx)) throw err(503, 'BillStack not configured yet.');
   const ts = req.headers.get('x-wiaxy-timestamp');
   const sig = req.headers.get('x-wiaxy-signature-256');
-  const tsNum = Number(ts);
-  if (!ts || !sig || !Number.isFinite(tsNum) ||
-      Math.abs(ctx.now() / 1000 - tsNum) > 300) {
+  // LIVE REALITY 2027-01-01: BillStack sends NO signature headers at all
+  // (verified from logged retries; docs claim x-wiaxy-*). Unsigned events
+  // are accepted only after API verification below (merchant_reference +
+  // account_number must match our DB AND BillStack getVirtualAccount).
+  const unsigned = !ts || !sig;
+  const expected = unsigned ? null
+    : await hmacSha256Hex(ctx.c.billstackSecret, `${ts}.${raw}`);
+  if (!unsigned && !timingSafeEqual(String(sig).trim().toLowerCase(), expected)) {
+    await logWebhook(ctx, { outcome: 'rejected_bad_signature',
+      detail: 'ts=' + ts + ' body=' + raw.slice(0, 1200) });
     return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
   }
-  const expected = await hmacSha256Hex(ctx.c.billstackSecret, `${ts}.${raw}`);
-  if (!timingSafeEqual(String(sig).trim().toLowerCase(), expected)) {
-    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
-  }
+  // Signature valid. Do NOT reject stale timestamps: BillStack retries
+  // non-200 deliveries, and a retry carrying the original timestamp would
+  // be rejected forever (2027-01-01 transfers never credited). Replay is
+  // harmless: ledger reference = unique transaction ref, credit once.
   let payload; try { payload = JSON.parse(raw); } catch { throw bad('Webhook body must be JSON.'); }
-  const event = payload.event || '';
   const data = payload.data || payload;
-  if (!/PAYMENT_NOTIF/i.test(event) && data.type !== 'RESERVED_ACCOUNT_TRANSACTION') {
+  const event = payload.event || data.event || data.type || '';
+  if (!/PAYMENT_NOTIF|RESERVED_ACCOUNT_TRANSACTION|payment/i.test(String(event))) {
+    await logWebhook(ctx, { outcome: 'ignored_event', event: String(event),
+      detail: raw.slice(0, 300) });
     return json(ctx, req, 200, { received: true, ignored: event || 'unknown' });
   }
-  const reference = data.reference;
-  const merchantReference = data.merchant_reference || data.merchantReference;
-  const accountNumber = String((data.account && data.account.account_number) ||
-    data.account_number || '');
-  if (!reference || !merchantReference) {
-    return json(ctx, req, 200, { received: true, ignored: 'no reference' });
-  }
-  const acct = await ctx.db.prepare(
+  // Field-name tolerant (docs example vs live payload may differ):
+  // merchant ref may arrive as merchant_reference, reference (our
+  // ZRV-BS-... value), or nested; account number likewise.
+  const reference = data.reference || data.transaction_ref || data.wiaxy_ref || null;
+  let merchantReference = data.merchant_reference || data.merchantReference ||
+    (String(reference || '').startsWith('ZRV-BS-') ? reference : null);
+  const accountNumber = String((data.account && (data.account.account_number || data.account.accountNumber)) ||
+    data.account_number || data.accountNumber || data.virtual_account_number || '');
+  let acct = merchantReference ? await ctx.db.prepare(
     "SELECT * FROM gateway_accounts WHERE gateway='billstack' AND merchant_reference=?")
-    .bind(String(merchantReference)).first();
-  if (!acct) return json(ctx, req, 200, { received: true, ignored: 'unknown account' });
-  // No account_number hard-match: a customer may hold BillStack accounts
-  // at several banks under one merchant reference (e.g. legacy 9PSB +
-  // upgraded Providus); signed webhook + our reference is the proof.
-  void accountNumber;
-  const amountKobo = Math.round(Number(data.amount) * 100);
+    .bind(String(merchantReference)).first() : null;
+  if (!acct && accountNumber) {
+    acct = await ctx.db.prepare(
+      "SELECT * FROM gateway_accounts WHERE gateway='billstack' AND account_number=?")
+      .bind(accountNumber).first();
+    if (acct) merchantReference = acct.merchant_reference;
+  }
+  const amtRaw = data.amount ?? data.amount_paid ?? data.amountPaid ?? data.value ??
+    data.credit_amount ?? data.transaction_amount;
+  const amountKobo = data.amount_kobo != null ? Math.round(Number(data.amount_kobo))
+    : Math.round(Number(String(amtRaw ?? '').replace(/[^0-9.]/g, '')) * 100);
+  if (!acct) {
+    await logWebhook(ctx, { outcome: 'ignored_unknown_account', event: String(event),
+      reference: reference && String(reference), merchantReference,
+      accountNumber, amountKobo: Number.isFinite(amountKobo) ? amountKobo : null,
+      detail: raw.slice(0, 400) });
+    return json(ctx, req, 200, { received: true, ignored: 'unknown account' });
+  }
   if (!Number.isInteger(amountKobo) || amountKobo <= 0 ||
       amountKobo > ctx.c.maxFund * 100 * 10) {
+    await logWebhook(ctx, { outcome: 'ignored_bad_amount', event: String(event),
+      reference: reference && String(reference), merchantReference,
+      accountNumber, detail: raw.slice(0, 400) });
     return json(ctx, req, 200, { received: true, ignored: 'bad amount' });
   }
-  const txnRef = data.transaction_ref || data.wiaxy_ref || reference;
+  if (unsigned) {
+    let verified = false;
+    try {
+      const res = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
+        ctx.c.billstackSecret, 'POST', '/thirdparty/getVirtualAccount/',
+        { reference: acct.merchant_reference });
+      const d = res.data || res;
+      const accts = Array.isArray(d.account) ? d.account : [d.account || d];
+      verified = String(d.merchant_reference || '') === String(acct.merchant_reference) &&
+        accts.some((a) => a && String(a.account_number || a.accountNumber || '') === accountNumber) &&
+        accountNumber === String(acct.account_number || '');
+    } catch (e) { verified = false; }
+    if (!verified) {
+      await logWebhook(ctx, { outcome: 'rejected_unsigned_unverified',
+        event: String(event), reference: reference && String(reference),
+        merchantReference, accountNumber, amountKobo,
+        detail: raw.slice(0, 600) });
+      return json(ctx, req, 401, { error: 'Unverified webhook.' });
+    }
+  }
+  const txnRef = data.transaction_ref || data.wiaxy_ref || data.session_id ||
+    data.sessionId || (String(reference || '').startsWith('ZRV-BS-') ? null : reference) ||
+    ('acct-' + accountNumber + '-' + amountKobo + '-' + (data.created_at || data.date || ts));
   const ledgerRef = 'ZRV-BILLSTACK-' + String(txnRef);
   const result = await creditWallet(ctx, { customerId: acct.customer_id,
     amountKobo, reference: ledgerRef, channel: 'billstack', event: 'PAYMENT_NOTIFICATION' });
+  await logWebhook(ctx, { outcome: result.credited ? (unsigned ? 'credited_unsigned_api_verified' : 'credited') : 'duplicate',
+    event: String(event), reference: String(txnRef), merchantReference,
+    accountNumber, amountKobo });
   if (result.credited) {
-    await ctx.notify(`💰 Zorva wallet funded via BillStack: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
-      `by ${result.wallet.customer_id}. New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${txnRef}`);
+    await ctx.notify(`\u{1F4B0} Zorva wallet funded via BillStack: \u20A6${(amountKobo / 100).toLocaleString('en-NG')} ` +
+      `by ${result.wallet.customer_id}. New balance \u20A6${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${txnRef}`);
   }
   return json(ctx, req, 200, { received: true, credited: result.credited,
     duplicate: Boolean(result.duplicate) });
+}
+// Fallback check ("I've sent it"): ask BillStack for the customer's
+// account (documented getVirtualAccount); if the response carries any
+// transaction list, credit unseen transfers idempotently. Also returns
+// current balance so the page can confirm. Webhook stays primary.
+async function handleBillstackCheck(ctx, req) {
+  await rateLimit(ctx, req, 'fund', 60);
+  const user = await requireUser(ctx, req);
+  if (!billstackConfigured(ctx)) throw err(503, 'BillStack payments are not live yet.');
+  const acct = await ctx.db.prepare(
+    "SELECT * FROM gateway_accounts WHERE customer_id=? AND gateway='billstack'")
+    .bind(user.customerId).first();
+  let creditedKobo = 0, checked = false, note = null;
+  if (acct) {
+    try {
+      const res = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
+        ctx.c.billstackSecret, 'POST', '/thirdparty/getVirtualAccount/',
+        { reference: acct.merchant_reference });
+      checked = true;
+      const d = res.data || res;
+      const lists = [d.transactions, d.payments, d.history, d.transaction_history,
+        res.transactions].filter(Array.isArray);
+      for (const list of lists) {
+        for (const t of list) {
+          const amt = Math.round(Number(String(t.amount ?? t.amount_paid ?? '')
+            .replace(/[^0-9.]/g, '')) * 100);
+          const ref = t.transaction_ref || t.wiaxy_ref || t.reference || t.session_id;
+          if (!ref || !Number.isInteger(amt) || amt <= 0) continue;
+          const r = await creditWallet(ctx, { customerId: user.customerId,
+            amountKobo: amt, reference: 'ZRV-BILLSTACK-' + String(ref),
+            channel: 'billstack', event: 'PAYMENT_NOTIFICATION_POLL' });
+          if (r.credited) creditedKobo += amt;
+        }
+      }
+      if (!lists.length) note = 'BillStack account confirmed; no transaction list in response.';
+    } catch (e) { note = 'BillStack check failed: ' + e.message; }
+  }
+  const wallet = await getWalletRow(ctx, user.customerId);
+  return json(ctx, req, 200, { checked, creditedKobo, note,
+    balanceKobo: wallet ? wallet.balance_kobo : 0,
+    balanceNgn: wallet ? wallet.balance_kobo / 100 : 0 });
 }
 async function settlePocketfiPayment(ctx, paymentId, expectedCustomerId) {
   const pending = await ctx.db.prepare(
@@ -2477,6 +2577,7 @@ async function route(ctx, req) {
   if (match && m === 'GET') return handleKoraVerify(ctx, req, decodeURIComponent(match[1]));
   if (m === 'POST' && p === '/api/payments/billstack/account') return handleBillstackAccount(ctx, req);
   if (m === 'POST' && p === '/api/payments/billstack/webhook') return handleBillstackWebhook(ctx, req);
+  if (m === 'POST' && p === '/api/payments/billstack/check') return handleBillstackCheck(ctx, req);
   if (m === 'POST' && p === '/api/payments/pocketfi/initialize') return handlePocketfiInitialize(ctx, req);
   if (m === 'POST' && p === '/api/payments/pocketfi/webhook') return handlePocketfiWebhook(ctx, req);
   match = p.match(/^\/api\/payments\/pocketfi\/verify\/(.+)$/);

@@ -1891,6 +1891,8 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       function payBody(html) { document.getElementById("payPageBody").innerHTML = html; }
       function openPayPage(amt) {
         payState = { amt: amt, balanceBefore: walletBalance, va: null };
+        try { sessionStorage.setItem("zorvaPay", JSON.stringify(
+          { amt: amt, balanceBefore: walletBalance })); } catch (e) {}
         location.hash = "#dashboard/pay-transfer";
         window.scrollTo(0, 0);
         payBody('<div class="pay-card"><div class="pay-spin" role="status" aria-label="Loading"></div>' +
@@ -1954,7 +1956,10 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         document.getElementById("payCheckBtn").addEventListener("click", function () { checkPayLanded(true); });
       }
       function checkPayLanded(manual) {
-        return apiFetch("/api/wallet/me").then(function (w) {
+        var pre = manual
+          ? apiFetch("/api/payments/billstack/check", { method: "POST", body: "{}" }).catch(function () { return null; })
+          : Promise.resolve(null);
+        return pre.then(function () { return apiFetch("/api/wallet/me"); }).then(function (w) {
           var bal = w && w.balanceNgn != null ? w.balanceNgn : walletBalance;
           if (payState && bal > payState.balanceBefore) {
             stopPayPoll();
@@ -1976,6 +1981,20 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           checkPayLanded(false);
         }, 8000);
       }
+      function restorePayPageIfBlank() {
+        if ((location.hash || "").indexOf("pay-transfer") < 0) return;
+        var body = document.getElementById("payPageBody");
+        if (payState && payState.va) { renderPayPage(); startPayPoll(); return; }
+        if (body && body.innerHTML.trim()) return;
+        var saved = null;
+        try { saved = JSON.parse(sessionStorage.getItem("zorvaPay") || "null"); } catch (e) {}
+        if (saved && saved.balanceBefore != null) walletBalance = saved.balanceBefore;
+        openPayPage(saved && saved.amt ? saved.amt : 100);
+      }
+      window.addEventListener("hashchange", function () {
+        setTimeout(restorePayPageIfBlank, 50);
+      });
+      setTimeout(restorePayPageIfBlank, 300);
       document.getElementById("payBackBtn").addEventListener("click", function () {
         stopPayPoll(); location.hash = "#dashboard/add-funds";
       });

@@ -20,6 +20,7 @@ function fakeD1() {
   sqlite.exec(readFileSync(new URL('../migrations/0005_supplier_balances.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0006_zpay_merchants.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0007_gateway_payments.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0008_webhook_events.sql', import.meta.url), 'utf8'));
   const wrap = (sql, binds = []) => ({
     bind(...b) { return wrap(sql, b); },
     async first() { return sqlite.prepare(sql).get(...binds) ?? null; },
@@ -130,6 +131,12 @@ async function mockFetch(url, init = {}) {
   }
   if (u.includes('api.billstack.co')) {
     assert.equal(init.headers.Authorization, 'Bearer ' + BILLSTACK_SECRET);
+    if (u.endsWith('/v2/thirdparty/getVirtualAccount/')) {
+      return reply({ status: true, message: 'ok', data: { reference: 'BS-REF-1',
+        merchant_reference: JSON.parse(init.body).reference,
+        account: [{ account_number: '7012345678', account_name: 'Zorva/A', bank_id: 'PROVIDUS' }],
+        transactions: globalThis.__bsTxns || [] } });
+    }
     if (u.endsWith('/v2/thirdparty/generateVirtualAccount/')) {
       const body = JSON.parse(init.body);
       assert.match(body.reference, /^ZRV-BS-/);
@@ -771,9 +778,12 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
   const sig = createHmac('sha256', BILLSTACK_SECRET).update(`${now}.${payload}`).digest('hex');
   assert.equal((await send(now, 'bad')).status, 401);
   const stale = now - 3600;
-  assert.equal((await send(stale,
-    createHmac('sha256', BILLSTACK_SECRET).update(`${stale}.${payload}`).digest('hex'))).status, 401);
-  let r = await send(now, sig); assert.equal((await r.json()).credited, true);
+  // Signed retry with original timestamp must not be rejected forever;
+  // ledger idempotency makes replay harmless.
+  const staleRes = await send(stale,
+    createHmac('sha256', BILLSTACK_SECRET).update(`${stale}.${payload}`).digest('hex'));
+  assert.equal(staleRes.status, 200); assert.equal((await staleRes.json()).credited, true);
+  let r = await send(now, sig); assert.equal((await r.json()).duplicate, true);
   r = await send(now, sig); assert.equal((await r.json()).duplicate, true);
   assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 200000);
   // second transfer into same account (new transaction_ref) credits again
@@ -785,6 +795,50 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
       'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig2 }, body: payload2 }));
   assert.equal((await r2.json()).credited, true);
   assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 400000);
+});
+await test('billstack check fallback credits txn list once; variant payload by account number', async () => {
+  const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
+  const gc = async (method, path, { body, token } = {}) => {
+    const res = await gapp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+      headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, data: await res.json().catch(() => null) };
+  };
+  const reg = await gc('POST', '/api/auth/register',
+    { body: { email: 'bs3@test.com', password: 'password123' } });
+  const tk = reg.data.token;
+  await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
+  globalThis.__bsTxns = [{ transaction_ref: 'BS-POLL-1', amount: '100' }];
+  try {
+    const c1 = await gc('POST', '/api/payments/billstack/check', { token: tk, body: {} });
+    assert.equal(c1.data.creditedKobo, 10000); assert.equal(c1.data.balanceKobo, 10000);
+    const c2 = await gc('POST', '/api/payments/billstack/check', { token: tk, body: {} });
+    assert.equal(c2.data.creditedKobo, 0);
+  } finally { globalThis.__bsTxns = []; }
+  // Variant: no merchant_reference, matched by account_number, amount_paid.
+  const payload = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
+    reference: 'BS-VAR-1', amount_paid: '1,500',
+    account_number: '7012345678' } });
+  const now = Math.floor(Date.now() / 1000);
+  const sig = createHmac('sha256', BILLSTACK_SECRET).update(`${now}.${payload}`).digest('hex');
+  const r = await gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/billstack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json',
+      'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig }, body: payload }));
+  assert.equal((await r.json()).credited, true);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 160000);
+  // Live BillStack sends NO signature headers: unsigned + API-verified credits.
+  const up = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
+    type: 'RESERVED_ACCOUNT_TRANSACTION', reference: 'R-TEST',
+    merchant_reference: globalThis.__bsInit.reference,
+    transaction_ref: 'BS-UNSIGNED-1', amount: 101,
+    account: { account_number: '7012345678' } } });
+  const ur = await gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/billstack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: up }));
+  assert.equal((await ur.json()).credited, true);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 170100);
 });
 await test('billstack bank fallback: Providus rejected -> Safehaven account', async () => {
   globalThis.__bsFailBanks = ['PROVIDUS'];

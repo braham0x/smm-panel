@@ -171,6 +171,13 @@ def main():
                              "errors": r.get("errors")}
     if not r.get("success"):
         print(json.dumps(out, indent=2)); return 3
+    # 0008 webhook events log (idempotent CREATE IF NOT EXISTS)
+    sql8 = open(os.path.join(HERE, "migrations", "0008_webhook_events.sql")).read()
+    s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query", {"sql": sql8})
+    out["d1_schema_0008"] = {"status": s, "success": r.get("success"),
+                             "errors": r.get("errors")}
+    if not r.get("success"):
+        print(json.dumps(out, indent=2)); return 3
     # upload script
     code = open(os.path.join(HERE, "src", "index.js"), "rb").read()
     metadata = {"main_module": "index.js", "compatibility_date": "2025-01-01",
