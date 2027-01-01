@@ -466,13 +466,18 @@ async function handleKoraVerify(ctx, req, reference) {
 
 // ---------- BillStack + PocketFi (added 2026-12-29 after Kora/Paystack
 // restrictions; both fail-closed until secrets are set) ----------
-// BillStack docs (docs.billstack.co): base https://api.billstack.co/v2,
-// Bearer secret, envelope {status,message,data}; reserved accounts at
-// /reserved-accounts, lookup by merchant `reference` or `email`, providers
+// BillStack docs (docs.billstack.co/create-account.md, verified 2027-01-01):
+// base https://api.billstack.co/v2, Bearer secret, envelope
+// {status,message,data}; create = POST /thirdparty/generateVirtualAccount/
+// {reference,email,phone,firstName,lastName,bank} (the guessed
+// /reserved-accounts path 404s with HTML — live error 2027-01-01), lookup
+// POST /thirdparty/getVirtualAccount/ by merchant `reference` or `email`,
+// providers
 // 9PSB/SAFEHAVEN/PROVIDUS/PALMPAY; webhook PAYMENT_NOTIFICATION signed
 // x-wiaxy-signature-256 = HMAC-SHA256 hex of "{timestamp}.{rawBody}" with
-// x-wiaxy-timestamp (reject >5min old). Payload data carries reference
-// (transaction), merchant_reference (supplied at account creation), amount,
+// x-wiaxy-timestamp (reject >5min old). Payload data carries reference =
+// merchant_reference = the virtual-account reference supplied at creation,
+// wiaxy_ref/transaction_ref = unique interbank transaction ref, amount,
 // account{account_number,...}. No documented transaction-verify endpoint was
 // reachable in the public docs, so crediting requires: valid signature +
 // fresh timestamp + merchant_reference matching an account WE created for a
@@ -531,10 +536,17 @@ async function handleBillstackAccount(ctx, req) {
         accountName: existing.account_name, bankName: existing.bank_name },
       note: 'Transfer any amount to this account; credits land automatically (1 credit = ₦1).' });
   }
+  const firstName = String(body.firstName || '').trim().slice(0, 100);
+  const lastName = String(body.lastName || '').trim().slice(0, 100);
+  const phone = String(body.phone || '').replace(/[^\d+]/g, '').slice(0, 20);
+  if (!firstName || !lastName || phone.replace(/\D/g, '').length < 10) {
+    throw bad('BillStack needs your first name, last name and phone number for the account.');
+  }
   const merchantReference = 'ZRV-BS-' + user.customerId;
   const created = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
-    ctx.c.billstackSecret, 'POST', '/reserved-accounts',
-    { reference: merchantReference, email: user.email, bank: ctx.c.billstackBank });
+    ctx.c.billstackSecret, 'POST', '/thirdparty/generateVirtualAccount/',
+    { reference: merchantReference, email: user.email, phone, firstName,
+      lastName, bank: ctx.c.billstackBank });
   const va = parseBillstackAccount(created);
   if (!va.accountNumber) throw err(502, 'BillStack did not return an account number.');
   await ctx.db.prepare(`INSERT INTO gateway_accounts(customer_id,gateway,account_number,
@@ -587,12 +599,13 @@ async function handleBillstackWebhook(ctx, req) {
       amountKobo > ctx.c.maxFund * 100 * 10) {
     return json(ctx, req, 200, { received: true, ignored: 'bad amount' });
   }
-  const ledgerRef = 'ZRV-BILLSTACK-' + String(reference);
+  const txnRef = data.transaction_ref || data.wiaxy_ref || reference;
+  const ledgerRef = 'ZRV-BILLSTACK-' + String(txnRef);
   const result = await creditWallet(ctx, { customerId: acct.customer_id,
     amountKobo, reference: ledgerRef, channel: 'billstack', event: 'PAYMENT_NOTIFICATION' });
   if (result.credited) {
     await ctx.notify(`💰 Zorva wallet funded via BillStack: ₦${(amountKobo / 100).toLocaleString('en-NG')} ` +
-      `by ${result.wallet.customer_id}. New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${reference}`);
+      `by ${result.wallet.customer_id}. New balance ₦${(result.wallet.balance_kobo / 100).toLocaleString('en-NG')}. Ref ${txnRef}`);
   }
   return json(ctx, req, 200, { received: true, credited: result.credited,
     duplicate: Boolean(result.duplicate) });

@@ -20,13 +20,18 @@ Add Funds shows "Coming soon" until secrets are set. No signup/spend done.
   (create account, transfer, confirm credit + account-name display).
 - Webhook URL to set in BillStack dashboard:
   https://api.zorvahub.org/api/payments/billstack/webhook
-- Flow: user taps "Get my account number" → POST /reserved-accounts
-  {reference: ZRV-BS-<customerId>, email, bank} → account stored in
+- Flow: user enters first/last name + phone, taps "Get my account number"
+  → POST /v2/thirdparty/generateVirtualAccount/ {reference:
+  ZRV-BS-<customerId>, email, phone, firstName, lastName, bank} (correct
+  endpoint per docs.billstack.co/create-account.md; the originally guessed
+  /reserved-accounts 404'd live 2027-01-01, fixed + deployed same day;
+  webhook dedupe uses transaction_ref/wiaxy_ref, since reference =
+  merchant_reference = account reference) → account stored in
   gateway_accounts. Transfer any amount; signed PAYMENT_NOTIFICATION
   webhook (x-wiaxy-signature-256 HMAC-SHA256 of "{timestamp}.{rawBody}",
   timestamp ≤5min old) credits amount received, once per transaction ref.
-- Caveat: public docs did not expose a transaction-verify endpoint or the
-  exact create-account body; crediting requires signature + merchant
+- Caveat: no transaction-verify endpoint in public docs; crediting
+  requires signature + merchant
   reference + stored account-number match. First live test: create account,
   send ₦100, confirm credit + Telegram alert; if create call errors, the
   API's own message is surfaced to fix the payload.
@@ -56,3 +61,9 @@ worker/test/worker-test.mjs: 29/29 pass incl. BillStack account+webhook
 credit-once/bad-sig/stale-timestamp, PocketFi init/webhook/verify
 credit-once/amount-mismatch/bad-sig, both unconfigured 503 + health false.
 Migration 0007_gateway_payments.sql applied live via deploy.py.
+
+- 2027-01-01: Braham removed Kora + PocketFi from deposit UI completely
+  (not using them); deposit methods now BillStack bank transfer (default),
+  Bank transfer virtual account, Card, ZPay USDT. Minimum fund already
+  100 credits; default amount changed 2,500 → 100 with 100 preset for
+  the ₦100 test.

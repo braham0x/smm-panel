@@ -985,8 +985,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           <div class="panel">
             <h3>Add funds</h3>
             <label class="f-label" for="fundAmount" style="margin-top:0">Credits</label>
-            <input class="f-input" id="fundAmount" type="number" inputmode="numeric" min="100" step="100" value="2500" />
+            <input class="f-input" id="fundAmount" type="number" inputmode="numeric" min="100" step="100" value="100" />
             <div class="preset-row" aria-label="Quick amounts">
+              <button class="preset" type="button" data-amt="100">100</button>
               <button class="preset" type="button" data-amt="1000">1,000</button>
               <button class="preset" type="button" data-amt="2500">2,500</button>
               <button class="preset" type="button" data-amt="5000">5,000</button>
@@ -995,12 +996,8 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             </div>
             <label class="f-label">Pay with</label>
             <div class="pay-options fund-options" role="radiogroup" aria-label="Funding method">
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="kora" checked />
-                <span class="box"><span class="t">Pay with Kora</span><span class="s" id="koraSub">Card / bank transfer · ₦</span></span></label>
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="billstack" />
+              <label class="pay-opt"><input type="radio" name="fundmethod" value="billstack" checked />
                 <span class="box"><span class="t">Bank transfer — BillStack</span><span class="s" id="billstackSub">Your own account number · ₦</span></span></label>
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="pocketfi" />
-                <span class="box"><span class="t">Pay with PocketFi</span><span class="s" id="pocketfiSub">Bank transfer checkout · ₦</span></span></label>
               <label class="pay-opt"><input type="radio" name="fundmethod" value="transfer" />
                 <span class="box"><span class="t">Bank transfer</span><span class="s">Virtual account</span></span></label>
               <label class="pay-opt"><input type="radio" name="fundmethod" value="card" />
@@ -1019,15 +1016,15 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
               <div class="zpay-warn">Tap <b>Add funds</b> below ↓<br />Then copy the big address. Send the exact amount.</div>
               <p class="verify-line">✓ Verify token only — <span id="zpayContractLabel">USDT · BEP-20 (BNB Smart Chain)</span>: <code id="zpayContract">0x55d398326f99059fF775485246999027B3197955</code> <span class="dont">✕ Don't send here</span></p>
             </div>
-            <div class="zpay-panel" id="pocketfiPanel">
-              <h4>PocketFi details</h4>
-              <p class="sub">PocketFi needs your name and phone for the transfer.</p>
-              <label class="f-label" for="pfiFirst">First name</label>
-              <input class="f-input" id="pfiFirst" type="text" autocomplete="given-name" />
-              <label class="f-label" for="pfiLast">Last name</label>
-              <input class="f-input" id="pfiLast" type="text" autocomplete="family-name" />
-              <label class="f-label" for="pfiPhone">Phone number</label>
-              <input class="f-input" id="pfiPhone" type="tel" autocomplete="tel" placeholder="0902 000 0000" />
+            <div class="zpay-panel" id="detailsPanel">
+              <h4>Your details</h4>
+              <p class="sub" id="detailsSub">Your bank needs your name and phone for the transfer account.</p>
+              <label class="f-label" for="bsFirst">First name</label>
+              <input class="f-input" id="bsFirst" type="text" autocomplete="given-name" />
+              <label class="f-label" for="bsLast">Last name</label>
+              <input class="f-input" id="bsLast" type="text" autocomplete="family-name" />
+              <label class="f-label" for="bsPhone">Phone number</label>
+              <input class="f-input" id="bsPhone" type="tel" autocomplete="tel" placeholder="0902 000 0000" />
             </div>
             <div class="pay-detail" id="fundDetail"></div>
             <button class="btn btn-primary place-btn" id="fundBtn" type="button">Add funds</button>
@@ -1720,9 +1717,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
 
       /* ---------- wallet funding ---------- */
       var FUND_LABELS = {
-        kora: "Kora — card / bank transfer (₦)",
         billstack: "BillStack — bank transfer (₦)",
-        pocketfi: "PocketFi — bank transfer (₦)",
         transfer: "Bank transfer",
         card: "Card",
         crypto: "ZPay — USDT"
@@ -1738,7 +1733,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       }
       function fundMethod() {
         var el = document.querySelector('input[name="fundmethod"]:checked');
-        return el ? el.value : "kora";
+        return el ? el.value : "billstack";
       }
       function fundAmount() {
         var v = parseInt(document.getElementById("fundAmount").value, 10);
@@ -1751,14 +1746,14 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         var amt = fundAmount();
         var zp = document.getElementById("zpayPanel");
         if (zp) zp.classList.toggle("show", method === "crypto");
-        var pp = document.getElementById("pocketfiPanel");
-        if (pp) pp.classList.toggle("show", method === "pocketfi");
+        var pp = document.getElementById("detailsPanel");
+        if (pp) pp.classList.toggle("show", method === "billstack");
         var net = ZPAY_NETWORKS[zpayNetwork()];
         var contractEl = document.getElementById("zpayContract");
         if (contractEl) contractEl.textContent = net.contract;
         var contractLbl = document.getElementById("zpayContractLabel");
         if (contractLbl) contractLbl.textContent = "USDT · " + net.label;
-        if (typeof renderKoraState === "function") renderKoraState();
+        if (typeof renderFundState === "function") renderFundState();
         var fd = document.getElementById("fundDetail");
         if (fd) {
           fd.innerHTML =
@@ -1871,58 +1866,22 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         box.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
       function fundError(err) { toast(err.message); }
-      var koraConfigured = null; // null=unknown, true/false from /api/health
-      var billstackConfigured = null, pocketfiConfigured = null;
-      function renderKoraState() {
-        var sub = document.getElementById("koraSub");
-        if (sub) sub.textContent = koraConfigured === false
-          ? "Coming soon — use USDT for now" : "Card / bank transfer · ₦";
+      var billstackConfigured = null; // null=unknown, true/false from /api/health
+      function renderFundState() {
         var bs = document.getElementById("billstackSub");
         if (bs) bs.textContent = billstackConfigured === false
           ? "Coming soon — use USDT for now" : "Your own account number · ₦";
-        var pf = document.getElementById("pocketfiSub");
-        if (pf) pf.textContent = pocketfiConfigured === false
-          ? "Coming soon — use USDT for now" : "Bank transfer checkout · ₦";
         var btn = document.getElementById("fundBtn");
-        if (btn && fundMethod() === "kora") {
-          btn.textContent = koraConfigured === false ? "Kora coming soon" : "Add funds";
-        } else if (btn && fundMethod() === "billstack") {
+        if (btn && fundMethod() === "billstack") {
           btn.textContent = billstackConfigured === false ? "BillStack coming soon" : "Get my account number";
-        } else if (btn && fundMethod() === "pocketfi") {
-          btn.textContent = pocketfiConfigured === false ? "PocketFi coming soon" : "Add funds";
         } else if (btn) btn.textContent = "Add funds";
       }
       if (AUTO_MODE) {
         apiFetch("/api/health").then(function (h) {
-          koraConfigured = !!(h && h.kora && h.kora.configured);
           billstackConfigured = !!(h && h.billstack && h.billstack.configured);
-          pocketfiConfigured = !!(h && h.pocketfi && h.pocketfi.configured);
-          renderKoraState(); renderWallet();
+          renderFundState(); renderWallet();
         }).catch(function () {});
       }
-      // Kora redirect return: ?kora_ref=ZRV-KORA-...#dashboard/add-funds
-      (function () {
-        var ref = new URLSearchParams(window.location.search).get("kora_ref");
-        if (!ref || !/^ZRV-KORA-[A-Za-z0-9-]+$/.test(ref)) return;
-        history.replaceState(null, "", window.location.pathname + "#dashboard/add-funds");
-        if (!sessionToken) { toast("Login to confirm your Kora payment"); return; }
-        apiFetch("/api/payments/kora/verify/" + encodeURIComponent(ref)).then(function (r) {
-          if (r.status === "success") { toast("Wallet credited"); loadAccount(); }
-          else toast("Payment " + (r.status || "pending") + " — credits land once confirmed");
-        }).catch(function (e) { toast(e.message); });
-      })();
-      // PocketFi return: reference saved before redirect, verified on return.
-      (function () {
-        var ref = null;
-        try { ref = localStorage.getItem("zorva_pocketfi_ref"); } catch (e) {}
-        if (!ref || !sessionToken) return;
-        apiFetch("/api/payments/pocketfi/verify/" + encodeURIComponent(ref)).then(function (r) {
-          if (r.status === "success") {
-            try { localStorage.removeItem("zorva_pocketfi_ref"); } catch (e) {}
-            toast("Wallet credited"); loadAccount();
-          }
-        }).catch(function () {});
-      })();
       document.getElementById("fundBtn").addEventListener("click", function () {
         var amt = fundAmount();
         if (amt < 100) { toast("Minimum 100 credits"); document.getElementById("fundAmount").focus(); return; }
@@ -1931,27 +1890,17 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         var btn = document.getElementById("fundBtn");
         btn.disabled = true;
         var done = function () { btn.disabled = false; };
-        if (method === "kora") {
-          if (koraConfigured === false) {
-            done(); toast("Kora is coming soon — use ZPay USDT for now"); return;
-          }
-          apiFetch("/api/payments/kora/initialize", { method: "POST", body: JSON.stringify({ amountCredits: amt }) })
-            .then(function (res) {
-              done();
-              if (res.checkout_url) {
-                showFundResult("Redirecting to Kora checkout…\nReference: " + res.reference + "\nCredits: " + credits(res.amountCredits));
-                var a=document.createElement("a"); a.href=res.checkout_url; document.body.appendChild(a); a.click();
-              } else fundError(new Error("Checkout unavailable. Try again."));
-            }).catch(function (e) {
-              done();
-              if (e.status === 503) { koraConfigured = false; renderKoraState(); toast("Kora is coming soon — use ZPay USDT for now"); }
-              else fundError(e);
-            });
-        } else if (method === "billstack") {
+        if (method === "billstack") {
           if (billstackConfigured === false) {
             done(); toast("BillStack is coming soon — use ZPay USDT for now"); return;
           }
-          apiFetch("/api/payments/billstack/account", { method: "POST", body: "{}" })
+          var bsBody = { firstName: document.getElementById("bsFirst").value.trim(),
+            lastName: document.getElementById("bsLast").value.trim(),
+            phone: document.getElementById("bsPhone").value.trim() };
+          if (!bsBody.firstName || !bsBody.lastName || bsBody.phone.replace(/\D/g, "").length < 10) {
+            done(); toast("Enter your first name, last name and phone for BillStack"); return;
+          }
+          apiFetch("/api/payments/billstack/account", { method: "POST", body: JSON.stringify(bsBody) })
             .then(function (res) {
               done();
               var va = res.virtualAccount || {};
@@ -1963,31 +1912,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
               } else toast("Account number not ready yet. Try again shortly.");
             }).catch(function (e) {
               done();
-              if (e.status === 503) { billstackConfigured = false; renderKoraState(); toast("BillStack is coming soon — use ZPay USDT for now"); }
-              else fundError(e);
-            });
-        } else if (method === "pocketfi") {
-          if (pocketfiConfigured === false) {
-            done(); toast("PocketFi is coming soon — use ZPay USDT for now"); return;
-          }
-          var pfiBody = { amountCredits: amt,
-            firstName: document.getElementById("pfiFirst").value.trim(),
-            lastName: document.getElementById("pfiLast").value.trim(),
-            phone: document.getElementById("pfiPhone").value.trim() };
-          if (!pfiBody.firstName || !pfiBody.lastName || pfiBody.phone.replace(/\D/g, "").length < 10) {
-            done(); toast("Enter your first name, last name and phone for PocketFi"); return;
-          }
-          apiFetch("/api/payments/pocketfi/initialize", { method: "POST", body: JSON.stringify(pfiBody) })
-            .then(function (res) {
-              done();
-              if (res.checkout_url) {
-                try { localStorage.setItem("zorva_pocketfi_ref", res.reference); } catch (e) {}
-                showFundResult("Redirecting to PocketFi checkout…\nReference: " + res.reference + "\nCredits: " + credits(res.amountCredits));
-                var a=document.createElement("a"); a.href=res.checkout_url; document.body.appendChild(a); a.click();
-              } else fundError(new Error("Checkout unavailable. Try again."));
-            }).catch(function (e) {
-              done();
-              if (e.status === 503) { pocketfiConfigured = false; renderKoraState(); toast("PocketFi is coming soon — use ZPay USDT for now"); }
+              if (e.status === 503) { billstackConfigured = false; renderFundState(); toast("BillStack is coming soon — use ZPay USDT for now"); }
               else fundError(e);
             });
         } else if (method === "card") {

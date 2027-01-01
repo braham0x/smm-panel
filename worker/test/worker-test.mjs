@@ -130,9 +130,11 @@ async function mockFetch(url, init = {}) {
   }
   if (u.includes('api.billstack.co')) {
     assert.equal(init.headers.Authorization, 'Bearer ' + BILLSTACK_SECRET);
-    if (u.endsWith('/v2/reserved-accounts')) {
+    if (u.endsWith('/v2/thirdparty/generateVirtualAccount/')) {
       const body = JSON.parse(init.body);
       assert.match(body.reference, /^ZRV-BS-/); assert.equal(body.bank, '9PSB');
+      assert.equal(body.firstName, 'Test'); assert.equal(body.lastName, 'User');
+      assert.equal(body.phone, '09029163518');
       globalThis.__bsInit = body;
       return reply({ status: true, message: 'ok', data: { reference: 'BS-REF-1',
         merchant_reference: body.reference, customer: body.email,
@@ -740,14 +742,18 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
     { body: { email: 'bs@test.com', password: 'password123' } });
   const tk = reg.data.token;
   assert.equal((await gc('POST', '/api/payments/billstack/account', { body: {} })).status, 401);
-  const acct = await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
+  assert.equal((await gc('POST', '/api/payments/billstack/account',
+    { token: tk, body: {} })).status, 400); // name/phone required by BillStack
+  const acct = await gc('POST', '/api/payments/billstack/account',
+    { token: tk, body: { firstName: 'Test', lastName: 'User', phone: '09029163518' } });
   assert.equal(acct.status, 201);
   assert.equal(acct.data.virtualAccount.accountNumber, '7012345678');
   const again = await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
   assert.equal(again.data.existing, true);
   const payload = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
-    type: 'RESERVED_ACCOUNT_TRANSACTION', reference: 'BS-TXN-1',
-    merchant_reference: globalThis.__bsInit.reference, amount: '2000',
+    type: 'RESERVED_ACCOUNT_TRANSACTION', reference: globalThis.__bsInit.reference,
+    merchant_reference: globalThis.__bsInit.reference,
+    transaction_ref: 'BS-TXN-1', wiaxy_ref: 'BS-TXN-1', amount: '2000',
     account: { account_number: '7012345678' } } });
   const send = (ts, sg) => gapp.fetch(new Request(
     'https://api.zorvahub.org/api/payments/billstack/webhook',
@@ -762,6 +768,15 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
   let r = await send(now, sig); assert.equal((await r.json()).credited, true);
   r = await send(now, sig); assert.equal((await r.json()).duplicate, true);
   assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 200000);
+  // second transfer into same account (new transaction_ref) credits again
+  const payload2 = payload.replaceAll('BS-TXN-1', 'BS-TXN-2');
+  const sig2 = createHmac('sha256', BILLSTACK_SECRET).update(`${now}.${payload2}`).digest('hex');
+  const r2 = await gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/billstack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json',
+      'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig2 }, body: payload2 }));
+  assert.equal((await r2.json()).credited, true);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 400000);
 });
 await test('pocketfi initialize + webhook/verify credits once, amount mismatch refused, bad sig 401', async () => {
   const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
