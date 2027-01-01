@@ -66,11 +66,14 @@ node server.js                       # PORT env, default 4000
 bash test/run-tests.sh
 ```
 
-Site: deploy `site/` to Cloudflare Pages project `zorva`
-(custom domains zorvahub.org, www.zorvahub.org). IMPORTANT: `_headers`
-and `_redirects` must be sent as filename multipart fields on the
-deployment request, NOT as manifest assets, or security headers and
-clean-URL redirects silently stop applying (verified 2027-01-01).
+Site: `python3 scripts/deploy-site.py` deploys `site/` to Cloudflare
+Pages project `zorva` (custom domains zorvahub.org, www.zorvahub.org).
+IMPORTANT: `_headers`, `_redirects` and `_worker.js` must be sent as
+filename multipart fields on the deployment request, NOT as manifest
+assets, or they silently stop applying (verified 2027-01-01).
+`site/_worker.js` (advanced mode) 301s www -> apex and reproduces
+`_headers`/`_redirects`, which Pages stops applying in advanced mode —
+keep all three in sync.
 
 ## Env vars (names only — values never in repo/chat)
 

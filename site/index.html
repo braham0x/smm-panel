@@ -608,7 +608,7 @@
     <main class="wrap">
     <div data-view="home">
       <div class="home-hero">
-        <p class="brandline">ZORVAHUB</p>
+        <p class="brandline">ZORVA</p>
         <h1>Grow your social presence.</h1>
         <p class="lede">Social media services, simple ordering and easy order tracking&mdash;all in one place.</p>
         <div class="hero-cta">
@@ -654,6 +654,8 @@
           <a class="svc-cat" href="#accounts"><span class="t">Accounts &amp; Pages <span class="badge">Coming soon</span></span><span class="d">Aged accounts and pages.</span></a>
           <a class="svc-cat" href="#esim"><span class="t">eSIM <span class="badge">Coming soon</span></span><span class="d">Travel data eSIM. Data only.</span></a>
           <a class="svc-cat" href="#telegram-subs"><span class="t">Telegram Subscribers</span><span class="d">Channel subscribers by request.</span></a>
+          <a class="svc-cat" href="#resellers"><span class="t">Resellers</span><span class="d">API access, child panels and mass orders for resellers.</span></a>
+          <a class="svc-cat" href="#zpay-business"><span class="t">ZPay for Business <span class="badge">Beta</span></span><span class="d">Accept USDT payments on your site or bot.</span></a>
         </div>
         <div id="socialMediaBody">
         <div class="sec-head" id="social-media"><div><h2>Social Media</h2><p id="servicesSub">Pick a platform. Prices per 1,000, in credits.</p></div></div>
@@ -822,6 +824,10 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           <div class="card"><h3>API access</h3><p>Order automatically from your site or bot.</p></div>
           <div class="card"><h3>Child panels</h3><p>Your own panel, your branding, your prices.</p></div>
           <div class="card"><h3>Mass orders</h3><p>Bulk orders with reseller discounts.</p></div>
+        </div>
+        <div class="panel" style="margin-top:16px">
+          <h3>Become a reseller</h3><p class="note">Contact support for API access, child panels and reseller pricing.</p>
+          <a class="btn btn-primary place-btn" href="#support">Contact support</a>
         </div>
       </section></div>
 
@@ -1086,7 +1092,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       <div class="wrap frow">
         <span><img class="foot-logo" src="/zorva-logo.png" alt="" width="680" height="612" /><b>ZORVA</b> — Global SMM panel.<br />Support: <a href="mailto:support@zorvahub.org">support@zorvahub.org</a></span>
         <nav aria-label="Policies">
-          <a href="#faq">FAQ</a><a href="#support">Support</a><a href="#terms">Terms</a><a href="#privacy">Privacy</a><a href="#refunds">Refunds</a>
+          <a href="#resellers">Resellers</a><a href="#zpay-business">ZPay for Business</a><a href="#faq">FAQ</a><a href="#support">Support</a><a href="#terms">Terms</a><a href="#privacy">Privacy</a><a href="#refunds">Refunds</a>
           <a href="mailto:support@zorvahub.org">Contact</a>
         </nav>
       </div>
@@ -2332,7 +2338,8 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         "Congo, The Democratic Republic of the": "DR Congo", "Congo": "Congo Republic",
         "Micronesia, Federated States of": "Micronesia", "Palestine, State of": "Palestine",
         "Brunei Darussalam": "Brunei", "Cabo Verde": "Cape Verde", "Swaziland": "Eswatini",
-        "Macedonia": "North Macedonia", "Czech Republic": "Czechia", "East Timor": "Timor-Leste" };
+        "Macedonia": "North Macedonia", "Czech Republic": "Czechia", "Czech": "Czechia",
+        "Papua new gvineya": "Papua New Guinea", "USA (2)": "United States (USA) 2", "East Timor": "Timor-Leste" };
       function vnDisplayName(name) {
         name = String(name || "").trim();
         if (VN_NAME_FIXES[name]) return VN_NAME_FIXES[name];
