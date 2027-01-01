@@ -978,8 +978,8 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             <div id="orderItems"></div>
             <div class="fee-row" id="feeRow" style="display:none"><span>Fee (3%)</span><span class="v" id="feeValue">0 credits</span></div>
             <div class="total-row"><span class="t">Total</span><span class="v" id="orderTotal">0 credits</span></div>
-            <label class="f-label" for="targetLink">Link</label>
-            <input class="f-input" id="targetLink" type="url" inputmode="url" placeholder="https://instagram.com/yourpage" />
+            <label class="f-label" for="targetLink" id="targetLinkLabel">Link</label>
+            <input class="f-input" id="targetLink" type="url" inputmode="url" placeholder="Paste your link" />
             <label class="f-label" for="contactInfo" id="contactLabel">WhatsApp or Telegram (optional)</label>
             <input class="f-input" id="contactInfo" type="text" placeholder="@username or phone" />
           </div>
@@ -1681,6 +1681,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
                 amount: costFor(s, v),
                 isAccount: false,
                 serviceId: s.id,
+                platform: s.platform,
                 qty: v
               });
               renderCart();
@@ -1751,6 +1752,41 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       var feeValueEl = document.getElementById("feeValue");
       var cartCountEl = document.getElementById("cartCount");
 
+      // Link example follows the service in the order, so a TikTok order
+      // never shows an Instagram example. Profile services (followers,
+      // subscribers, members) get a profile/channel example; post services
+      // (likes, views, comments...) get a post/video example.
+      var LINK_EXAMPLES = {
+        Instagram: { profile: "https://instagram.com/yourusername", post: "https://instagram.com/p/yourpost" },
+        TikTok: { profile: "https://tiktok.com/@yourusername", post: "https://tiktok.com/@yourusername/video/1234567890" },
+        YouTube: { profile: "https://youtube.com/@yourchannel", post: "https://youtube.com/watch?v=yourvideo" },
+        X: { profile: "https://x.com/yourusername", post: "https://x.com/yourusername/status/1234567890" },
+        Facebook: { profile: "https://facebook.com/yourpage", post: "https://facebook.com/yourpage/posts/1234567890" },
+        Telegram: { profile: "https://t.me/yourchannel", post: "https://t.me/yourchannel/123" }
+      };
+      function syncLinkPlaceholder() {
+        var input = document.getElementById("targetLink");
+        var label = document.getElementById("targetLinkLabel");
+        if (!input) return;
+        var items = cart.filter(function (c) { return !c.isAccount; });
+        var platforms = [];
+        items.forEach(function (c) {
+          var p = c.platform || (c.detail || "").split("·").pop().trim();
+          if (p && platforms.indexOf(p) < 0) platforms.push(p);
+        });
+        if (platforms.length !== 1 || !LINK_EXAMPLES[platforms[0]]) {
+          input.placeholder = "Paste your link";
+          if (label) label.textContent = "Link";
+          return;
+        }
+        var platform = platforms[0];
+        var profile = items.some(function (c) {
+          return /follower|subscriber|member/i.test(c.title || "");
+        });
+        input.placeholder = LINK_EXAMPLES[platform][profile ? "profile" : "post"];
+        if (label) label.textContent = platform + " link";
+      }
+
       function cartTotals() {
         var subtotal = cart.reduce(function (sum, c) { return sum + c.amount; }, 0);
         var acctSubtotal = cart.filter(function (c) { return c.isAccount; }).reduce(function (sum, c) { return sum + c.amount; }, 0);
@@ -1787,6 +1823,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         feeValueEl.textContent = credits(t.fee);
         orderTotalEl.textContent = credits(t.total);
         document.getElementById("summaryBox").classList.remove("show");
+        syncLinkPlaceholder();
         renderWallet();
       }
 
