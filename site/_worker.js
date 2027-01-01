@@ -14,6 +14,8 @@ const REDIRECTS = {
   "/services": "/#services",
   "/dashboard": "/#dashboard/overview",
   "/how": "/#how",
+  "/zpay": "/#zpay-business",
+  "/zpay-terms": "/#zpay-terms",
 };
 const HEADERS = {
   "X-Content-Type-Options": "nosniff",

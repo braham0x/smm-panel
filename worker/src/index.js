@@ -1267,7 +1267,19 @@ async function pollCrypto(ctx) {
     if (!chain.address) { perChain[chain.key] = { skipped: 'not configured' }; continue; }
     try {
       perChain[chain.key] = chain.type === 'solana' ? await pollSolana(ctx, chain) : await pollEvm(ctx, chain);
-    } catch (e) { perChain[chain.key] = { error: e.message }; }
+      await ctx.db.prepare('INSERT OR IGNORE INTO chain_state(chain) VALUES(?)').bind(chain.key).run();
+      await ctx.db.prepare('UPDATE chain_state SET last_polled_ms=?, last_error=NULL WHERE chain=?')
+        .bind(ctx.now(), chain.key).run();
+    } catch (e) {
+      perChain[chain.key] = { error: e.message };
+      try {
+        await ctx.db.prepare('INSERT OR IGNORE INTO chain_state(chain) VALUES(?)').bind(chain.key).run();
+        const prev = await ctx.db.prepare('SELECT last_error FROM chain_state WHERE chain=?').bind(chain.key).first();
+        await ctx.db.prepare('UPDATE chain_state SET last_error=? WHERE chain=?')
+          .bind(String(e.message).slice(0, 300), chain.key).run();
+        if (!prev || !prev.last_error) await ctx.notify(`🚨 ZPay watcher failing on ${chain.label}: ${e.message}. Payments on this network may not confirm until fixed.`);
+      } catch { /* monitoring best-effort */ }
+    }
     detected += perChain[chain.key].detected || 0;
     credited += perChain[chain.key].credited || 0;
   }
@@ -1294,7 +1306,7 @@ async function queueZpayWebhook(ctx, inv) {
   const merchant = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?')
     .bind(inv.merchant_id).first();
   if (!merchant || !merchant.webhook_url) return;
-  const payload = { event: 'invoice.paid', invoice: zpayInvoiceOut(ctx, inv) };
+  const payload = { id: 'evt_' + randHex(8), event: 'invoice.paid', createdAt: nowIso(), invoice: zpayInvoiceOut(ctx, inv) };
   await ctx.db.prepare(`INSERT OR IGNORE INTO zpay_webhook_deliveries
     (id,merchant_id,invoice_id,event,payload_json,status,attempts,next_attempt_ms,created_at)
     VALUES(?,?,?,'invoice.paid',?,'pending',0,?,?)`)
@@ -1312,9 +1324,13 @@ async function deliverZpayWebhooks(ctx) {
   for (const d of rows) {
     try {
       const sig = await hmacHex(d.webhook_secret || '', d.payload_json);
+      const ts = Math.floor(ctx.now() / 1000);
+      const tsSig = await hmacHex(d.webhook_secret || '', ts + '.' + d.payload_json);
       const res = await ctx.fetchImpl(d.webhook_url, { method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-ZPay-Event': d.event,
-          'X-ZPay-Signature': 'sha256=' + sig },
+          'X-ZPay-Event-Id': d.id, 'X-ZPay-Timestamp': String(ts),
+          'X-ZPay-Signature': 'sha256=' + sig,
+          'X-ZPay-Signature-V2': 't=' + ts + ',sha256=' + tsSig },
         body: d.payload_json });
       if (!res.ok) throw new Error('webhook HTTP ' + res.status);
       await ctx.db.prepare("UPDATE zpay_webhook_deliveries SET status='delivered', attempts=attempts+1, delivered_at=? WHERE id=?")
@@ -1366,17 +1382,20 @@ async function handleZpayRegister(ctx, req) {
   if (payoutAddress && !validPayoutAddress(payoutNetwork || 'bep20', payoutAddress)) {
     throw bad('payoutAddress does not match payoutNetwork. Check network and address.');
   }
+  const country = String(body.country || '').trim().slice(0, 60);
+  if (!country) throw bad('country is required (where your business operates).');
+  if (body.acceptTerms !== true) throw bad('acceptTerms must be true: read the ZPay merchant beta terms at zorvahub.org/#zpay-terms first.');
   const email = normEmail(body.email);
   const existing = await ctx.db.prepare('SELECT id,status FROM zpay_merchants WHERE email=?').bind(email).first();
   if (existing) return json(ctx, req, 200, { id: existing.id, status: existing.status,
     message: 'Already registered. Onboarding is manual; we will email your API key after approval.' });
   const id = 'ZPAY-M-' + randHex(5).toUpperCase();
-  await ctx.db.prepare(`INSERT INTO zpay_merchants(id,business_name,email,webhook_url,payout_address,payout_network,website,use_case,status,created_at)
-    VALUES(?,?,?,?,?,?,?,?,'pending',?)`)
-    .bind(id, businessName, email, webhookUrl, payoutAddress, payoutNetwork, website, useCase, nowIso()).run();
+  await ctx.db.prepare(`INSERT INTO zpay_merchants(id,business_name,email,webhook_url,payout_address,payout_network,website,use_case,country,terms_accepted_at,status,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?)`)
+    .bind(id, businessName, email, webhookUrl, payoutAddress, payoutNetwork, website, useCase, country, nowIso(), nowIso()).run();
   await ctx.notify(`🏢 ZPay merchant application: ${businessName} <${email}> id ${id}. Approve via admin endpoint.`);
   return json(ctx, req, 201, { id, status: 'pending',
-    message: 'Application received. Onboarding is manual; API key issued after approval.' });
+    message: 'Application received. Manual review, usually within 1 business day. If approved, your API key is sent to your application email.' });
 }
 async function handleZpayApprove(ctx, req, id) {
   await requireAdmin(ctx, req);
@@ -1425,7 +1444,7 @@ function validPayoutAddress(network, address) {
 }
 function merchantOut(m) {
   return { id: m.id, businessName: m.business_name, email: m.email, status: m.status,
-    website: m.website || null, useCase: m.use_case || null,
+    website: m.website || null, useCase: m.use_case || null, country: m.country || null,
     webhookUrl: m.webhook_url || null, payoutNetwork: m.payout_network || null,
     payoutAddress: m.payout_address || null, feeBps: m.fee_bps,
     feePercent: m.fee_bps / 100, feeMinUsdt: '0.100',
@@ -1477,6 +1496,12 @@ async function handleZpayPayoutCreate(ctx, req) {
   if (!validPayoutAddress(network, address)) {
     throw bad(`A valid ${network} payout address is required. Check the network matches the address.`);
   }
+  // Stolen-key protection: a payout address changed in the last 24h
+  // cannot receive a payout yet (merchant was warned at change time).
+  if (merchant.payout_address_changed_at && address === merchant.payout_address &&
+      ctx.now() - Date.parse(merchant.payout_address_changed_at) < 24 * 3600 * 1000) {
+    throw bad('Payout address was changed less than 24 hours ago. For security, payouts to a new address wait 24 hours.');
+  }
   const bal = await zpayBalance(ctx, merchant.id);
   if (amountMilli > bal.availableMilli) {
     throw bad(`Insufficient available balance: ${bal.availableUsdt} USDT available.`);
@@ -1524,9 +1549,13 @@ async function handleZpayUpdateProfile(ctx, req) {
   if (payoutAddress && !validPayoutAddress(payoutNetwork || 'bep20', payoutAddress)) {
     throw bad('payoutAddress does not match payoutNetwork.');
   }
+  const addressChanged = payoutAddress !== merchant.payout_address || payoutNetwork !== merchant.payout_network;
   await ctx.db.prepare(
-    'UPDATE zpay_merchants SET webhook_url=?, payout_network=?, payout_address=? WHERE id=?')
-    .bind(webhookUrl, payoutNetwork, payoutAddress, merchant.id).run();
+    `UPDATE zpay_merchants SET webhook_url=?, payout_network=?, payout_address=?,
+     payout_address_changed_at=CASE WHEN ? THEN ? ELSE payout_address_changed_at END WHERE id=?`)
+    .bind(webhookUrl, payoutNetwork, payoutAddress, addressChanged ? 1 : 0, nowIso(), merchant.id).run();
+  if (addressChanged && payoutAddress) await ctx.notify(
+    `🔐 ZPay payout address changed for merchant ${merchant.id} (${merchant.business_name}) to ${payoutAddress} (${payoutNetwork}). Payouts to it are held 24h.`);
   const fresh = await ctx.db.prepare('SELECT * FROM zpay_merchants WHERE id=?')
     .bind(merchant.id).first();
   return json(ctx, req, 200, merchantOut(fresh));
@@ -1535,14 +1564,17 @@ async function handleZpayWebhookTest(ctx, req) {
   await rateLimit(ctx, req, 'zpay-webhook-test', 20);
   const merchant = await requireMerchant(ctx, req);
   if (!merchant.webhook_url) throw bad('Set a webhookUrl first (PATCH /api/zpay/me).');
-  const payload = { event: 'webhook.test', test: true, merchantId: merchant.id,
+  const payload = { id: 'evt_' + randHex(8), event: 'webhook.test', test: true, merchantId: merchant.id,
     sentAt: nowIso(), message: 'ZPay webhook test. Verify X-ZPay-Signature with your webhook secret.' };
   const raw = JSON.stringify(payload);
   const sig = await hmacHex(merchant.webhook_secret || '', raw);
+  const ts = Math.floor(ctx.now() / 1000);
+  const tsSig = await hmacHex(merchant.webhook_secret || '', ts + '.' + raw);
   try {
     const res = await ctx.fetchImpl(merchant.webhook_url, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-ZPay-Event': 'webhook.test',
-        'X-ZPay-Signature': 'sha256=' + sig }, body: raw });
+        'X-ZPay-Timestamp': String(ts), 'X-ZPay-Signature': 'sha256=' + sig,
+        'X-ZPay-Signature-V2': 't=' + ts + ',sha256=' + tsSig }, body: raw });
     return json(ctx, req, 200, { delivered: res.ok, status: res.status, event: 'webhook.test' });
   } catch (e) {
     return json(ctx, req, 200, { delivered: false, error: String(e.message).slice(0, 200) });
@@ -1560,7 +1592,7 @@ async function handleZpaySimulatePaid(ctx, req, id) {
   const fresh = await getInvoiceRow(ctx, id);
   // Signed webhook exactly like a real payment, flagged test:true.
   if (merchant.webhook_url) {
-    const payload = { event: 'invoice.paid', test: true, invoice: zpayInvoiceOut(ctx, fresh) };
+    const payload = { id: 'evt_' + randHex(8), event: 'invoice.paid', test: true, createdAt: nowIso(), invoice: zpayInvoiceOut(ctx, fresh) };
     await ctx.db.prepare(`INSERT OR IGNORE INTO zpay_webhook_deliveries
       (id,merchant_id,invoice_id,event,payload_json,status,attempts,next_attempt_ms,created_at)
       VALUES(?,?,?,'invoice.paid',?,'pending',0,?,?)`)
@@ -3016,7 +3048,13 @@ async function route(ctx, req) {
       'GET /api/virtual-numbers/catalog', 'GET /api/virtual-numbers/price',
       'POST /api/virtual-numbers/orders', 'GET /api/virtual-numbers/orders',
       'GET /api/virtual-numbers/orders/:id', 'POST /api/virtual-numbers/orders/:id/cancel',
-      'POST /api/zpay/merchants/register', 'POST /api/zpay/invoices', 'GET /api/zpay/invoices/:id', 'GET /api/zpay/balance',
+      'POST /api/zpay/merchants/register', 'GET /api/zpay/me', 'PATCH /api/zpay/me',
+      'POST /api/zpay/invoices', 'GET /api/zpay/invoices', 'GET /api/zpay/invoices/:id',
+      'POST /api/zpay/invoices/:id/cancel', 'POST /api/zpay/invoices/:id/simulate-paid (test)',
+      'GET /api/zpay/balance', 'POST /api/zpay/payouts', 'GET /api/zpay/payouts',
+      'POST /api/zpay/keys/rotate', 'POST /api/zpay/webhook-secret/rotate',
+      'POST /api/zpay/webhooks/test', 'GET /api/zpay/webhooks/deliveries',
+      'POST /api/zpay/webhooks/deliveries/:id/redeliver',
       'GET /api/support/tickets/:id?email=',
       'GET /api/admin/support/tickets', 'PATCH /api/admin/support/tickets/:id'] });
   }
@@ -3034,17 +3072,12 @@ async function route(ctx, req) {
       crypto: { configured: Object.values(ctx.c.chains).some((c) => c.address),
         networks: Object.values(ctx.c.chains).filter((c) => c.address)
           .map((c) => ({ network: c.key, label: c.label, contract: c.contract })) },
-      support: { adminConfigured: Boolean(ctx.c.adminToken && ctx.c.adminToken.length >= 16),
-        categories: Object.keys(CATEGORIES) },
-      telegramAlerts: { configured: Boolean(ctx.c.telegramToken && ctx.c.telegramChat) },
+      support: { categories: Object.keys(CATEGORIES) },
       virtualNumbers: { configured: vnConfigured(ctx),
         grizzly: Boolean(ctx.c.grizzlyApiKey), fivesim: fivesimConfigured(ctx) },
       zpay: { configured: true, feeBps: 100, feeMinUsdt: '0.100', payoutMinUsd: 5, settlement: 'manual-beta', testMode: true, networks: ['bep20','polygon','solana'],
-        minUsd: 1, creditsPerUsd: ctx.c.usdNgnRate },
-      supplierBalances: { alertsEnabled: ctx.c.balAlertsEnabled,
-        pollMinutes: ctx.c.balPollMin, dailySummaryWat: '08:00',
-        thresholds: { smmgenUsd: ctx.c.balAlertSmmgen, grizzlyUsd: ctx.c.balAlertGrizzly,
-          fivesim: ctx.c.balAlertFivesim } } });
+        minUsd: 1, maxUsd: 10000, payoutTiming: 'within 24h on business days (manual beta)', creditsPerUsd: ctx.c.usdNgnRate },
+      supplierBalances: { alertsEnabled: ctx.c.balAlertsEnabled } });
   }
   needDb(ctx);
   await rateLimit(ctx, req, 'global', 600);

@@ -790,11 +790,11 @@
       </section>
       <section id="zpay-business">
         <div class="sec-head"><div><h2>ZPay for Business</h2><p class="note">Accept USDT payments on your site or bot. Manual onboarding.</p></div><span class="badge">Beta</span></div>
-        <p class="note">Your customers pay USDT on BEP-20, Polygon or Solana. ZPay watches the chain, confirms payment, and sends your server a signed webhook. Fee: 1% per paid invoice (min $0.10 — so $20 invoice = $0.20 fee, you keep $19.80). Settlement manual in beta, payout minimum $5. Test mode included: simulate a paid invoice + webhook before going live, no real money.</p>
+        <p class="note">Your customers pay USDT on BEP-20, Polygon or Solana. ZPay watches the chain, confirms payment, and sends your server a signed webhook. Fee: 1% per paid invoice (min $0.10 — so $20 invoice = $0.20 fee, you keep $19.80). Settlement manual in beta, payout minimum $5, paid within 24 hours on business days after review. Customer payments are held by ZPay until payout — read the <a href="#zpay-terms">merchant beta terms</a> before applying. Manual review usually within 1 business day; if approved, your API key is sent to your application email. Wrong amount or wrong network does not auto-confirm: contact support with the transaction hash, do not ask the customer to pay again first. Test mode included: simulate a paid invoice + webhook before going live, no real money.</p>
         <div class="acct-grid">
           <article class="card cat-card"><h3>1. Create invoice</h3><p>POST /api/zpay/invoices with your API key, amount + your order reference.</p></article>
           <article class="card cat-card"><h3>2. Customer pays</h3><p>Exact USDT amount to the address we return, on the network you chose.</p></article>
-          <article class="card cat-card"><h3>3. Webhook</h3><p>invoice.paid signed with your webhook secret (HMAC-SHA256). Retried until delivered.</p></article>
+          <article class="card cat-card"><h3>3. Webhook</h3><p>invoice.paid signed with your webhook secret (HMAC-SHA256). Retried up to 8 times with backoff.</p></article>
         </div>
         <div class="panel" style="margin-top:16px">
           <h3>Apply for merchant access</h3>
@@ -809,11 +809,14 @@
             <input class="f-input" id="zpUseCase" type="text" placeholder="e.g. digital goods, subscriptions" /></div>
             <div class="full"><label class="f-label" for="zpWebhook">Webhook URL (https, optional)</label>
             <input class="f-input" id="zpWebhook" type="url" placeholder="https://yoursite.com/zpay-webhook" /></div>
+            <div><label class="f-label" for="zpCountry">Country you operate in</label>
+            <input class="f-input" id="zpCountry" type="text" placeholder="e.g. Nigeria" /></div>
             <div><label class="f-label" for="zpPayoutNetwork">Payout network</label>
             <select class="f-input" id="zpPayoutNetwork"><option value="bep20">BEP-20 (BSC)</option><option value="polygon">Polygon</option><option value="solana">Solana</option></select></div>
             <div><label class="f-label" for="zpPayoutAddress">Payout USDT address</label>
             <input class="f-input" id="zpPayoutAddress" type="text" placeholder="Address on the network above" /></div>
           </div>
+          <label class="note" style="display:block;margin-top:12px"><input type="checkbox" id="zpTerms" /> I accept the <a href="#zpay-terms">ZPay merchant beta terms</a>, including that ZPay holds customer USDT until payout.</label>
           <button class="btn btn-primary place-btn" id="zpApplyBtn" type="button">Apply</button>
           <p id="zpApplyStatus" aria-live="polite"></p>
           <details><summary>API docs</summary><pre style="white-space:pre-wrap">Base: https://api.zorvahub.org
@@ -842,9 +845,30 @@ GET  /api/zpay/webhooks/deliveries
 POST /api/zpay/webhooks/deliveries/:id/redeliver
 
 Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;HMAC-SHA256(webhookSecret, rawBody)&gt;
+Replay protection: also verify X-ZPay-Signature-V2: t=&lt;unix&gt;,sha256=&lt;HMAC(secret, t + "." + rawBody)&gt;,
+reject timestamps older than 5 minutes, and store the event id (body.id / X-ZPay-Event-Id) so repeats are ignored.
 Verify on the raw body, then check invoice.reference + status=paid. Retried up to 8 times.
-Fee: 1% min $0.10. Settlement manual in beta; payout paid to your address after review.</pre></details>
+NEVER fulfil an order from a test webhook (test:true / status test_paid) — no money moved.
+Same reference reused returns the original invoice unchanged, even if amount differs: use a new reference per order.
+Invoice statuses: pending, detected (confirming), paid, expired (late payment within 24h can still pay), cancelled, test_pending, test_paid.
+Sample create response: {"id":"ZRV-CRYPTO-AB12CD34EF56","status":"pending","chain":"bep20","network":"BEP-20 (BNB Smart Chain)",
+"amountUsdt":"20.037","baseUsd":20,"payToAddress":"0x...","reference":"order-123","feeUsdt":"0.200","netUsdt":"19.800",
+"expiresAt":"2027-01-01T12:30:00.000Z","confirmationsRequired":15}
+Errors are JSON {"error":"..."}: 400 validation, 401 bad/missing API key, 404 not found, 429 rate limit
+(register 5/min, invoices 120/min, payouts 20/min per IP), 503 network not configured.
+Fee: 1% min $0.10 (a $1 payment therefore costs 10% — price small items accordingly). Invoice $1-$10,000.
+Settlement manual in beta, payout min $5, within 24h on business days. Payout-address changes hold payouts 24h.
+Node/Python examples: ask support, or see the API above — any HTTPS client works.</pre></details>
         </div>
+      </section>
+      <section id="zpay-terms">
+        <div class="sec-head"><div><h2>ZPay merchant beta terms</h2></div><span class="badge">Beta</span></div>
+        <div class="panel"><p class="note">Plain summary, updated 1 January 2027. ZPay is operated by Zorva (zorvahub.org) as a manually approved beta, not a bank.</p>
+        <p class="note"><b>How money moves:</b> your customer sends USDT to a ZPay wallet address. ZPay holds it until you request payout (minimum $5), then sends it to your payout address, normally within 24 hours on business days after review. Fee is 1% per paid invoice, minimum $0.10. Network fees on payout are paid by ZPay in beta. Merchant balances are recorded separately from Zorva credits and are not used for Zorva operations.</p>
+        <p class="note"><b>Exact payments:</b> customers must send the exact amount on the exact network shown. Wrong-amount or wrong-network payments do not auto-confirm and may be unrecoverable; contact support with the transaction hash. Refunds to customers are manual in beta and need a support request.</p>
+        <p class="note"><b>Security:</b> keep your API key and webhook secret private. Changing your payout address holds payouts to the new address for 24 hours. Tell support immediately if a key leaks; rotate it in the API.</p>
+        <p class="note"><b>Not allowed:</b> illegal goods/services, fraud, sanctions evasion, or businesses you cannot describe honestly. ZPay may suspend a merchant or hold a payout for review where fraud or legal risk is suspected, and will explain where it lawfully can.</p>
+        <p class="note"><b>Closure:</b> if the beta closes, merchants will be notified by email and remaining recorded balances paid to their payout address after review. Support: <a href="#support">support page</a> / support@zorvahub.org.</p></div>
       </section>
       <section id="resellers">
         <div class="sec-head"><div><h2>Resellers</h2></div></div>
@@ -2540,7 +2564,9 @@ Fee: 1% min $0.10. Settlement manual in beta; payout paid to your address after 
             useCase: document.getElementById("zpUseCase").value,
             webhookUrl: document.getElementById("zpWebhook").value,
             payoutNetwork: document.getElementById("zpPayoutNetwork").value,
-            payoutAddress: document.getElementById("zpPayoutAddress").value }) })
+            payoutAddress: document.getElementById("zpPayoutAddress").value,
+            country: document.getElementById("zpCountry").value,
+            acceptTerms: document.getElementById("zpTerms").checked }) })
           .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
           .then(function (x) { status.textContent = x.ok ? x.d.message : (x.d.error || "Failed. Try again."); })
           .catch(function () { status.textContent = "Network error. Try again."; })
@@ -2721,11 +2747,11 @@ Fee: 1% min $0.10. Settlement manual in beta; payout paid to your address after 
       (function () {
         "use strict";
         var VIEWS = ["home","services","how","faq","support","login","register","dashboard"];
-        var ALIASES = { "": "home", "accounts": "services", "virtual-numbers": "services", "telegram-subs": "services", "resellers": "services", "proxies": "services", "esim": "services", "social-media": "services", "zpay-business": "services",
+        var ALIASES = { "": "home", "accounts": "services", "virtual-numbers": "services", "telegram-subs": "services", "resellers": "services", "proxies": "services", "esim": "services", "social-media": "services", "zpay-business": "services", "zpay-terms": "services",
           "terms": "faq", "privacy": "faq", "refunds": "faq", "policies": "faq",
           "wallet": "dashboard/add-funds", "checkout": "dashboard/new-order", "track": "dashboard/my-orders",
           "admin": "dashboard/settings" };
-        var SVC_SECTIONS = ["telegram-subs", "virtual-numbers", "proxies", "accounts", "esim", "zpay-business", "resellers"];
+        var SVC_SECTIONS = ["telegram-subs", "virtual-numbers", "proxies", "accounts", "esim", "zpay-business", "zpay-terms", "resellers"];
         function route() {
           var rawHash = (location.hash || "").replace(/^#\/?/, "");
           var hash = rawHash;

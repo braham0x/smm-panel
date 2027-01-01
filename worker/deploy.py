@@ -200,6 +200,22 @@ def main():
         out["d1_schema_0009"] = {"status": s, "success": r.get("success"), "errors": r.get("errors")}
         if not r.get("success"):
             print(json.dumps(out, indent=2)); return 3
+    # 0010 zpay hardening: ALTERs only if country missing
+    s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query",
+                {"sql": "PRAGMA table_info(zpay_merchants)"})
+    cols = []
+    try:
+        cols = [row.get("name") for row in r["result"][0]["results"]]
+    except Exception:
+        pass
+    if "country" in cols:
+        out["d1_schema_0010"] = {"skipped": "country already present"}
+    else:
+        sql10 = open(os.path.join(HERE, "migrations", "0010_zpay_hardening.sql")).read()
+        s, r = call("POST", f"/accounts/{acct}/d1/database/{db_id}/query", {"sql": sql10})
+        out["d1_schema_0010"] = {"status": s, "success": r.get("success"), "errors": r.get("errors")}
+        if not r.get("success"):
+            print(json.dumps(out, indent=2)); return 3
     # upload script
     code = open(os.path.join(HERE, "src", "index.js"), "rb").read()
     metadata = {"main_module": "index.js", "compatibility_date": "2025-01-01",

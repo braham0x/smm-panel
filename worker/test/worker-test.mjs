@@ -22,6 +22,7 @@ function fakeD1() {
   sqlite.exec(readFileSync(new URL('../migrations/0007_gateway_payments.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0008_webhook_events.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0009_zpay_payouts.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0010_zpay_hardening.sql', import.meta.url), 'utf8'));
   const wrap = (sql, binds = []) => ({
     bind(...b) { return wrap(sql, b); },
     async first() { return sqlite.prepare(sql).get(...binds) ?? null; },
@@ -720,8 +721,7 @@ await test('supplier balance alerts: low crossing, dedupe, recovery, admin endpo
     return { status: res.status, data: await res.json().catch(() => null) };
   };
   const health = await cB('GET', '/api/health');
-  assert.equal(health.data.supplierBalances.thresholds.smmgenUsd, 2);
-  assert.equal(health.data.supplierBalances.thresholds.grizzlyUsd, 1);
+  assert.equal(health.data.supplierBalances.thresholds, undefined); // internal detail not public
   globalThis.__smmgenBalance = '0.72'; globalThis.__grizzlyBalance = '0.50'; globalThis.__fivesimBalance = 500;
   globalThis.__telegramAlerts = [];
   const r1 = await cB('GET', '/api/admin/supplier-balances', { headers: { 'x-admin-token': 'admin-token-1234567890' } });
@@ -766,7 +766,7 @@ await test('supplier balance alerts disabled: no Telegram, health flag off', asy
 
 await test('zpay merchant: register, approve, invoice idempotent, paid webhook signed, balance', async () => {
   const reg = await call('POST', '/api/zpay/merchants/register', { body: {
-    businessName: 'Test Shop', email: 'shop@test.com',
+    businessName: 'Test Shop', email: 'shop@test.com', country: 'Nigeria', acceptTerms: true,
     webhookUrl: 'https://merchant.example/zpay-webhook' } });
   assert.equal(reg.status, 201); assert.equal(reg.data.status, 'pending');
   // pending merchant has no key yet
@@ -800,6 +800,10 @@ await test('zpay merchant: register, approve, invoice idempotent, paid webhook s
   const expect = 'sha256=' + createHmac('sha256', appr.data.webhookSecret)
     .update(JSON.stringify(wh.body)).digest('hex');
   assert.equal(wh.headers['X-ZPay-Signature'], expect);
+  assert.ok(wh.headers['X-ZPay-Event-Id']); assert.ok(wh.body.id); assert.ok(wh.body.createdAt);
+  const ts = wh.headers['X-ZPay-Timestamp'];
+  assert.equal(wh.headers['X-ZPay-Signature-V2'], 't=' + ts + ',sha256=' +
+    createHmac('sha256', appr.data.webhookSecret).update(ts + '.' + JSON.stringify(wh.body)).digest('hex'));
   const bal = await call('GET', '/api/zpay/balance', { token: mtoken });
   assert.equal(bal.data.paidInvoices, 1);
   assert.equal(bal.data.feesUsdt, '0.200');
@@ -807,11 +811,11 @@ await test('zpay merchant: register, approve, invoice idempotent, paid webhook s
 
 await test('zpay v2: onboarding validation, test mode, payout ledger, rotation, suspend', async () => {
   const badAddr = await call('POST', '/api/zpay/merchants/register', { body: {
-    businessName: 'Bad Addr', email: 'badaddr@test.com', payoutNetwork: 'solana',
+    businessName: 'Bad Addr', email: 'badaddr@test.com', country: 'Nigeria', acceptTerms: true, payoutNetwork: 'solana',
     payoutAddress: '0x' + '11'.repeat(20) } });
   assert.equal(badAddr.status, 400);
   const reg = await call('POST', '/api/zpay/merchants/register', { body: {
-    businessName: 'Payout Shop', email: 'payout@test.com',
+    businessName: 'Payout Shop', email: 'payout@test.com', country: 'Nigeria', acceptTerms: true,
     website: 'https://merchant.example', useCase: 'digital goods',
     webhookUrl: 'https://merchant.example/zpay-webhook',
     payoutNetwork: 'bep20', payoutAddress: '0x' + 'ab'.repeat(20) } });
@@ -861,6 +865,13 @@ await test('zpay v2: onboarding validation, test mode, payout ledger, rotation, 
   assert.equal(paid.data.status, 'paid');
   bal = await call('GET', '/api/zpay/balance', { token: key });
   assert.equal(bal.data.paidOutUsdt, '10.000');
+  assert.equal((await call('POST', '/api/zpay/merchants/register', { body: {
+    businessName: 'No Terms', email: 'noterms@test.com', country: 'Nigeria' } })).status, 400);
+  const chg = await call('PATCH', '/api/zpay/me', { token: key,
+    body: { payoutAddress: '0x' + 'cd'.repeat(20) } });
+  assert.equal(chg.status, 200);
+  const held = await call('POST', '/api/zpay/payouts', { token: key, body: { amountUsd: 5, reference: 'po-held' } });
+  assert.equal(held.status, 400); assert.match(held.data.error, /24 hours/);
   // cancel + key rotation + suspend/reactivate
   const cinv = await call('POST', '/api/zpay/invoices', { token: key,
     body: { amountUsd: 5, network: 'bep20', reference: 'cancel-1' } });
