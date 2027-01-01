@@ -569,6 +569,14 @@
       .pick-card.type{min-height:96px;justify-content:center}
       @media (max-width:900px){.pick-grid{grid-template-columns:repeat(2,1fr)}}
       @media (max-width:560px){.pick-grid{grid-template-columns:1fr 1fr;gap:10px}.pick-card{padding:16px;min-height:104px}.pick-card .name{font-size:1.02rem}.pick-card .meta{font-size:.82rem}}
+      .svc-cats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 26px}
+      .svc-cat{display:flex;flex-direction:column;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px;text-decoration:none;color:var(--ink);box-shadow:var(--shadow)}
+      .svc-cat:hover{border-color:var(--accent)}
+      .svc-cat .t{font-weight:800;font-size:1.08rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+      .svc-cat .d{color:var(--ink-2);font-size:.9rem;font-weight:600}
+      .svc-cat.live{border:2px solid var(--accent);background:var(--accent-soft)}
+      @media (max-width:900px){.svc-cats{grid-template-columns:repeat(2,1fr)}}
+      @media (max-width:560px){.svc-cats{grid-template-columns:1fr}}
       .hero{padding:44px 0 4px}
       section{padding:34px 0 6px}
     </style>
@@ -635,7 +643,16 @@
     </div>
 
     <div data-view="services" hidden><section id="services">
-        <div class="sec-head"><div><h2>Services</h2><p id="servicesSub">Pick a platform. Prices per 1,000, in credits.</p></div></div>
+        <div class="sec-head"><div><h2>Services</h2><p>Pick a category.</p></div></div>
+        <div class="svc-cats">
+          <a class="svc-cat" href="#social-media"><span class="t">Social Media</span><span class="d">Facebook, TikTok, Instagram, YouTube, X, Telegram &amp; more — followers, views, likes.</span></a>
+          <a class="svc-cat live" href="#virtual-numbers"><span class="t">Virtual Numbers <span class="badge">Live</span></span><span class="d">Foreign numbers for SMS codes. Pick country, pick website, buy.</span></a>
+          <a class="svc-cat" href="#proxies"><span class="t">Proxies <span class="badge">Coming soon</span></span><span class="d">Residential, mobile and static ISP proxies.</span></a>
+          <a class="svc-cat" href="#accounts"><span class="t">Accounts &amp; Pages <span class="badge">Coming soon</span></span><span class="d">Aged accounts and pages.</span></a>
+          <a class="svc-cat" href="#esim"><span class="t">eSIM <span class="badge">Coming soon</span></span><span class="d">Travel data eSIM. Data only.</span></a>
+          <a class="svc-cat" href="#telegram-subs"><span class="t">Telegram Subscribers</span><span class="d">Channel subscribers by request.</span></a>
+        </div>
+        <div class="sec-head" id="social-media"><div><h2>Social Media</h2><p id="servicesSub">Pick a platform. Prices per 1,000, in credits.</p></div></div>
         <div class="catalogue-tools">
           <label class="sr-only" for="serviceSearch">Search all services</label>
           <input class="f-input" id="serviceSearch" type="search" placeholder="Search all services" />
@@ -653,33 +670,29 @@
         <div class="grid" id="serviceGrid" hidden></div>
         <button class="btn btn-ghost show-more" id="showMoreBtn" type="button" hidden>Show more</button>
       </section>
-      <section id="accounts">
-        <div class="sec-head"><div><h2>Accounts &amp; Pages</h2><p class="note">Coming soon — not available to order yet.</p></div><span class="badge">Coming soon</span></div>
-        <div class="acct-grid">
-          <article class="card cat-card"><h3>X accounts</h3><p>Aged and established accounts.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>Instagram pages</h3><p>Pages in popular niches.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>TikTok accounts</h3><p>Accounts with followers in place.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>YouTube channels</h3><p>Channels with subscribers.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>Facebook pages</h3><p>Aged pages with reach.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>Telegram channels</h3><p>Channels with members.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>Streaming logins</h3><p>Netflix and more, discounted.</p><p><span class="badge">Coming soon</span></p></article>
-          <article class="card cat-card"><h3>Other logins</h3><p>Tools and subscriptions.</p><p><span class="badge">Coming soon</span></p></article>
-        </div>
-        <div class="panel" style="margin-top:16px">
-          <h3>Request — Coming soon</h3><p class="note">Accounts &amp; Pages are not available yet. Ordering opens soon.</p>
+      <section id="telegram-subs">
+        <div class="sec-head"><div><h2>Telegram Subscribers</h2></div></div>
+        <div class="panel">
+          <h3>Request</h3>
+          <p><strong>Launch price: 20,000 credits per 100 subscribers</strong> <s>normally 30,000 credits</s></p>
           <div class="form-grid">
-            <div><label class="f-label" for="acctWant">What are you looking for?</label>
-            <input class="f-input" id="acctWant" type="text" placeholder="e.g. Aged X account" disabled /></div>
-            <div><label class="f-label" for="acctContact">WhatsApp or Telegram</label>
-            <input class="f-input" id="acctContact" type="text" placeholder="@username or phone" disabled /></div>
-            <div class="full"><label class="f-label" for="acctNotes">Details (optional)</label>
-            <input class="f-input" id="acctNotes" type="text" placeholder="Niche, followers, budget" disabled /></div>
+            <div><label class="f-label" for="tgChannel">Channel link</label>
+            <input class="f-input" id="tgChannel" type="url" inputmode="url" placeholder="https://t.me/yourchannel" /></div>
+            <div><label class="f-label" for="tgTarget">Target subscribers</label>
+            <input class="f-input" id="tgTarget" type="number" inputmode="numeric" min="100" step="100" placeholder="1000" /></div>
+            <div><label class="f-label" for="tgCurrent">Current subscribers (optional)</label>
+            <input class="f-input" id="tgCurrent" type="number" inputmode="numeric" min="0" placeholder="250" /></div>
+            <div><label class="f-label" for="tgContact">WhatsApp or Telegram</label>
+            <input class="f-input" id="tgContact" type="text" placeholder="@username or phone" /></div>
+            <div class="full"><label class="f-label" for="tgNotes">Channel topic</label>
+            <input class="f-input" id="tgNotes" type="text" placeholder="e.g. Football, comedy, crypto" /></div>
           </div>
-          <button class="btn btn-primary place-btn" id="acctRequestBtn" type="button" disabled>Coming soon</button>
-          <div class="summary-box" id="acctSummaryBox">
-            <label class="f-label" for="acctSummary">Your request</label>
-            <textarea id="acctSummary" readonly></textarea>
-            <div class="summary-actions"><button class="btn btn-primary" id="acctCopyBtn" type="button" disabled>Copy</button></div>
+          <p id="tgEstimate" aria-live="polite"></p>
+          <button class="btn btn-primary place-btn" id="tgRequestBtn" type="button">Send request</button>
+          <div class="summary-box" id="tgSummaryBox">
+            <label class="f-label" for="tgSummary">Your request</label>
+            <textarea id="tgSummary" readonly></textarea>
+            <div class="summary-actions"><button class="btn btn-primary" id="tgCopyBtn" type="button">Copy</button></div>
           </div>
         </div>
       </section>
@@ -689,12 +702,10 @@
         <div class="panel" style="margin-top:16px">
           <h3 id="vnTitle">Buy a number — Coming soon</h3>
           <div class="form-grid">
-            <div><label class="f-label" for="vnCountry">Country</label>
-            <input class="f-input" id="vnCountry" type="text" list="vnCountryList" placeholder="Start typing, e.g. USA" disabled autocomplete="off" />
-            <datalist id="vnCountryList"></datalist></div>
-            <div><label class="f-label" for="vnService">Website / app</label>
-            <input class="f-input" id="vnService" type="text" list="vnServiceList" placeholder="Start typing, e.g. WhatsApp" disabled autocomplete="off" />
-            <datalist id="vnServiceList"></datalist></div>
+            <div><label class="f-label" for="vnCountry">1. Country</label>
+            <select class="f-input" id="vnCountry" disabled><option value="">Loading countries…</option></select></div>
+            <div><label class="f-label" for="vnService">2. Website / app</label>
+            <select class="f-input" id="vnService" disabled><option value="">Pick a country first</option></select></div>
           </div>
           <p id="vnPrice" aria-live="polite"></p>
           <button class="btn btn-primary place-btn" id="vnBuyBtn" type="button" disabled>Coming soon</button>
@@ -727,6 +738,36 @@
           <button class="btn btn-primary place-btn" type="button" disabled>Coming soon</button>
         </div>
       </section>
+      <section id="accounts">
+        <div class="sec-head"><div><h2>Accounts &amp; Pages</h2><p class="note">Coming soon — not available to order yet.</p></div><span class="badge">Coming soon</span></div>
+        <div class="acct-grid">
+          <article class="card cat-card"><h3>X accounts</h3><p>Aged and established accounts.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>Instagram pages</h3><p>Pages in popular niches.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>TikTok accounts</h3><p>Accounts with followers in place.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>YouTube channels</h3><p>Channels with subscribers.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>Facebook pages</h3><p>Aged pages with reach.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>Telegram channels</h3><p>Channels with members.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>Streaming logins</h3><p>Netflix and more, discounted.</p><p><span class="badge">Coming soon</span></p></article>
+          <article class="card cat-card"><h3>Other logins</h3><p>Tools and subscriptions.</p><p><span class="badge">Coming soon</span></p></article>
+        </div>
+        <div class="panel" style="margin-top:16px">
+          <h3>Request — Coming soon</h3><p class="note">Accounts &amp; Pages are not available yet. Ordering opens soon.</p>
+          <div class="form-grid">
+            <div><label class="f-label" for="acctWant">What are you looking for?</label>
+            <input class="f-input" id="acctWant" type="text" placeholder="e.g. Aged X account" disabled /></div>
+            <div><label class="f-label" for="acctContact">WhatsApp or Telegram</label>
+            <input class="f-input" id="acctContact" type="text" placeholder="@username or phone" disabled /></div>
+            <div class="full"><label class="f-label" for="acctNotes">Details (optional)</label>
+            <input class="f-input" id="acctNotes" type="text" placeholder="Niche, followers, budget" disabled /></div>
+          </div>
+          <button class="btn btn-primary place-btn" id="acctRequestBtn" type="button" disabled>Coming soon</button>
+          <div class="summary-box" id="acctSummaryBox">
+            <label class="f-label" for="acctSummary">Your request</label>
+            <textarea id="acctSummary" readonly></textarea>
+            <div class="summary-actions"><button class="btn btn-primary" id="acctCopyBtn" type="button" disabled>Copy</button></div>
+          </div>
+        </div>
+      </section>
       <section id="esim">
         <div class="sec-head"><div><h2>eSIM</h2><p class="note">Coming soon — not available to order yet.</p></div><span class="badge">Coming soon</span></div>
         <p class="note">Travel data eSIM for 186 countries, QR install. <strong>Data only — no phone number, no calls, no SMS codes.</strong> Check your phone supports eSIM.</p>
@@ -738,32 +779,6 @@
         <div class="panel" style="margin-top:16px">
           <h3>Request — Coming soon</h3><p class="note">eSIM is not available yet. Ordering opens soon.</p>
           <button class="btn btn-primary place-btn" type="button" disabled>Coming soon</button>
-        </div>
-      </section>
-      <section id="telegram-subs">
-        <div class="sec-head"><div><h2>Telegram Subscribers</h2></div></div>
-        <div class="panel">
-          <h3>Request</h3>
-          <p><strong>Launch price: 20,000 credits per 100 subscribers</strong> <s>normally 30,000 credits</s></p>
-          <div class="form-grid">
-            <div><label class="f-label" for="tgChannel">Channel link</label>
-            <input class="f-input" id="tgChannel" type="url" inputmode="url" placeholder="https://t.me/yourchannel" /></div>
-            <div><label class="f-label" for="tgTarget">Target subscribers</label>
-            <input class="f-input" id="tgTarget" type="number" inputmode="numeric" min="100" step="100" placeholder="1000" /></div>
-            <div><label class="f-label" for="tgCurrent">Current subscribers (optional)</label>
-            <input class="f-input" id="tgCurrent" type="number" inputmode="numeric" min="0" placeholder="250" /></div>
-            <div><label class="f-label" for="tgContact">WhatsApp or Telegram</label>
-            <input class="f-input" id="tgContact" type="text" placeholder="@username or phone" /></div>
-            <div class="full"><label class="f-label" for="tgNotes">Channel topic</label>
-            <input class="f-input" id="tgNotes" type="text" placeholder="e.g. Football, comedy, crypto" /></div>
-          </div>
-          <p id="tgEstimate" aria-live="polite"></p>
-          <button class="btn btn-primary place-btn" id="tgRequestBtn" type="button">Send request</button>
-          <div class="summary-box" id="tgSummaryBox">
-            <label class="f-label" for="tgSummary">Your request</label>
-            <textarea id="tgSummary" readonly></textarea>
-            <div class="summary-actions"><button class="btn btn-primary" id="tgCopyBtn" type="button">Copy</button></div>
-          </div>
         </div>
       </section>
       <section id="zpay-business">
@@ -2208,23 +2223,34 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         return { country: vnFind(vnCountries, document.getElementById("vnCountry").value),
                  service: vnFind(vnServices, document.getElementById("vnService").value) };
       }
-      function vnFillList(id, list) {
-        document.getElementById(id).innerHTML = list.map(function (x) {
-          return '<option value="' + esc(x.name) + '"></option>';
-        }).join("");
+      var VN_POPULAR_COUNTRIES = ["USA", "United States", "United Kingdom", "UK", "Nigeria", "Canada", "Germany", "France", "Netherlands", "India", "Indonesia", "Philippines", "Brazil", "Spain", "Italy"];
+      var VN_POPULAR_SERVICES = ["WhatsApp", "Telegram", "Instagram", "Facebook", "TikTok", "Google", "YouTube", "Twitter", "X", "Discord", "Snapchat", "Netflix", "Amazon", "Microsoft", "Apple", "PayPal", "Binance", "OpenAI", "ChatGPT"];
+      function vnSorted(list, popular) {
+        return list.slice().sort(function (a, b) {
+          var ai = popular.indexOf(a.name), bi = popular.indexOf(b.name);
+          if (ai >= 0 || bi >= 0) return (ai < 0 ? 999 : ai) - (bi < 0 ? 999 : bi);
+          return a.name.localeCompare(b.name);
+        });
+      }
+      function vnFillSelect(id, list, placeholder) {
+        document.getElementById(id).innerHTML = '<option value="">' + esc(placeholder) + "</option>" +
+          list.map(function (x) {
+            return '<option value="' + esc(String(x.code)) + '">' + esc(x.name) + "</option>";
+          }).join("");
       }
       function vnLoadCatalog() {
         apiFetch("/api/virtual-numbers/catalog").then(function (data) {
           if (!data || !data.configured) return; // stays Coming soon
           vnConfigured = true;
           vnCountries = data.countries || []; vnServices = data.services || [];
-          vnFillList("vnCountryList", vnCountries);
-          vnFillList("vnServiceList", vnServices);
+          vnCountries = vnSorted(vnCountries, VN_POPULAR_COUNTRIES);
+          vnServices = vnSorted(vnServices, VN_POPULAR_SERVICES);
+          vnFillSelect("vnCountry", vnCountries, "Select country (" + vnCountries.length + " available)");
+          vnFillSelect("vnService", vnServices, "Select website / app (" + vnServices.length + " available)");
           document.getElementById("vnNote").textContent = "Pick country + website. Pay in credits, code shows here.";
           document.getElementById("vnBadge").textContent = "Live";
           document.getElementById("vnTitle").textContent = "Buy a number";
           document.getElementById("vnCountry").disabled = false;
-          document.getElementById("vnService").disabled = false;
           var btn = document.getElementById("vnBuyBtn");
           btn.disabled = false; btn.textContent = "Buy number";
         }).catch(function () { /* stays Coming soon */ });
@@ -2240,7 +2266,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           apiFetch("/api/virtual-numbers/price?country=" + encodeURIComponent(sel.country.code) +
             "&service=" + encodeURIComponent(sel.service.code)).then(function (data) {
             el.textContent = data && data.priceCredits
-              ? "Price: " + credits(data.priceCredits) + " — auto-refund if no code in 20 minutes."
+              ? "Price: " + credits(data.priceCredits) +
+                (data.available ? " · " + Number(data.available).toLocaleString("en-US") + " numbers available" : "") +
+                " — auto-refund if no code in 20 minutes."
               : "No numbers available for that pick right now.";
           }).catch(function (err) { el.textContent = err.message; });
         }, 350);
@@ -2278,16 +2306,19 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           navigator.clipboard.writeText(el.value).then(done, function () { document.execCommand("copy"); done(); });
         } else { document.execCommand("copy"); done(); }
       }
-      document.getElementById("vnCountry").addEventListener("input", vnUpdatePrice);
-      document.getElementById("vnService").addEventListener("input", vnUpdatePrice);
+      document.getElementById("vnCountry").addEventListener("change", function () {
+        document.getElementById("vnService").disabled = !this.value;
+        vnUpdatePrice();
+      });
+      document.getElementById("vnService").addEventListener("change", vnUpdatePrice);
       document.getElementById("vnCopyNumberBtn").addEventListener("click", function () { vnCopy("vnNumber"); });
       document.getElementById("vnCopyCodeBtn").addEventListener("click", function () { vnCopy("vnCode"); });
       document.getElementById("vnBuyBtn").addEventListener("click", function () {
         if (!vnConfigured) return;
         if (!requireLogin("buy a number")) return;
         var sel = vnSelection();
-        if (!sel.country) { toast("Pick a country from the list"); return; }
-        if (!sel.service) { toast("Pick a website/app from the list"); return; }
+        if (!sel.country) { toast("Select a country"); return; }
+        if (!sel.service) { toast("Select a website/app"); return; }
         var btn = document.getElementById("vnBuyBtn");
         btn.disabled = true; btn.textContent = "Buying…";
         if (!vnIdemKey) vnIdemKey = "vn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
@@ -2543,7 +2574,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       (function () {
         "use strict";
         var VIEWS = ["home","services","how","faq","support","login","register","dashboard"];
-        var ALIASES = { "": "home", "accounts": "services", "virtual-numbers": "services", "telegram-subs": "services", "resellers": "services",
+        var ALIASES = { "": "home", "accounts": "services", "virtual-numbers": "services", "telegram-subs": "services", "resellers": "services", "proxies": "services", "esim": "services", "social-media": "services", "zpay-business": "services",
           "terms": "faq", "privacy": "faq", "refunds": "faq", "policies": "faq",
           "wallet": "dashboard/add-funds", "checkout": "dashboard/new-order", "track": "dashboard/my-orders",
           "admin": "dashboard/settings" };
