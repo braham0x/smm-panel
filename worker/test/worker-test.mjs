@@ -2,7 +2,7 @@
 // mocked supplier/Paystack/RPC fetch. Run: node test/worker-test.mjs
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
-import { createHmac } from 'node:crypto';
+import { createHmac, createHash } from 'node:crypto';
 import assert from 'node:assert';
 import { createHandler } from '../src/index.js';
 
@@ -318,9 +318,10 @@ await test('order debits server price, idempotent, status, cancel refunds', asyn
   assert.equal((await call('GET', '/api/orders?limit=1&offset=1', { token })).data.orders.length, 0);
   assert.equal((await call('GET', '/api/orders', { token: other.data.token })).data.total, 0);
   assert.equal((await call('GET', '/api/orders')).status, 401);
+  // Completed order cannot be cancelled for a refund (audit fix).
   const cancel = await call('POST', `/api/orders/${r.data.id}/cancel`, { token, body: {} });
-  assert.equal(cancel.data.refundedKobo, 80000);
-  assert.equal((await call('GET', '/api/wallet/me', { token })).data.balanceKobo, 100000);
+  assert.equal(cancel.status, 409);
+  assert.equal((await call('GET', '/api/wallet/me', { token })).data.balanceKobo, 20000);
 });
 await test('supplier balance admin only', async () => {
   assert.equal((await call('GET', '/api/balance', { token })).status, 401);
@@ -355,7 +356,7 @@ await test('crypto invoice + cron poll credits after confirmations, replay safe'
   poll = await app.scheduled();
   assert.equal(poll.perChain.bep20.credited, 1);
   const w = await call('GET', '/api/wallet/me', { token });
-  assert.equal(w.data.balanceKobo, 100000 + Math.round(milli * 1500 * 100 / 1000));
+  assert.equal(w.data.balanceKobo, 20000 + Math.round(milli * 1500 * 100 / 1000));
   const got = await call('GET', '/api/wallet/fund/crypto/' + inv.data.id, { token });
   assert.equal(got.data.status, 'paid');
   poll = await app.scheduled();
@@ -926,7 +927,8 @@ await test('billstack check fallback credits txn list once; variant payload by a
       'x-wiaxy-timestamp': String(now), 'x-wiaxy-signature-256': sig }, body: payload }));
   assert.equal((await r.json()).credited, true);
   assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 149250); // +1500-53.75
-  // Live BillStack sends NO signature headers: unsigned + API-verified credits.
+  // SECURITY: forged unsigned webhook (customer knows own account/ref)
+  // must NOT credit; only API-confirmed transaction credits.
   const up = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
     type: 'RESERVED_ACCOUNT_TRANSACTION', reference: 'R-TEST',
     merchant_reference: globalThis.__bsInit.reference,
@@ -935,8 +937,27 @@ await test('billstack check fallback credits txn list once; variant payload by a
   const ur = await gapp.fetch(new Request(
     'https://api.zorvahub.org/api/payments/billstack/webhook',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: up }));
-  assert.equal((await ur.json()).credited, true);
+  const uj = await ur.json();
+  assert.equal(uj.credited, false); assert.equal(uj.pending, true);
+  assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 149250);
+  globalThis.__bsTxns = [{ transaction_ref: 'BS-UNSIGNED-1', amount: 101 }];
+  const ur2 = await gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/billstack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: up }));
+  assert.equal((await ur2.json()).credited, true);
+  globalThis.__bsTxns = [];
   assert.equal((await gc('GET', '/api/wallet/me', { token: tk })).data.balanceKobo, 153975); // +101-53.75
+  // Legacy x-wiaxy-signature = md5(secret) also authenticates.
+  const lp = JSON.stringify({ event: 'PAYMENT_NOTIFICATION', data: {
+    merchant_reference: globalThis.__bsInit.reference,
+    transaction_ref: 'BS-LEGACY-1', amount: 201,
+    account: { account_number: '7012345678' } } });
+  const lr = await gapp.fetch(new Request(
+    'https://api.zorvahub.org/api/payments/billstack/webhook',
+    { method: 'POST', headers: { 'Content-Type': 'application/json',
+      'x-wiaxy-signature': createHash('md5').update(BILLSTACK_SECRET).digest('hex') },
+      body: lp }));
+  assert.equal((await lr.json()).credited, true);
 });
 await test('billstack bank fallback: Providus rejected -> Safehaven account', async () => {
   globalThis.__bsFailBanks = ['PROVIDUS'];

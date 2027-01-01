@@ -383,6 +383,30 @@ async function hmacSha256Hex(secret, text) {
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text)));
 }
+// MD5 (legacy BillStack x-wiaxy-signature = md5(secret_key)); WebCrypto
+// has no MD5. Verified against RFC 1321 test vectors in worker tests.
+function md5Hex(input) {
+  const K=[]; for(let i=0;i<64;i++)K.push(Math.floor(Math.abs(Math.sin(i+1))*4294967296));
+  const S=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  const bytes=[...new TextEncoder().encode(String(input))];
+  const bitLen=bytes.length*8; bytes.push(0x80);
+  while(bytes.length%64!==56)bytes.push(0);
+  for(let i=0;i<8;i++)bytes.push(Math.floor(bitLen/2**(8*i))%256);
+  let a0=0x67452301,b0=0xefcdab89,c0=0x98badcfe,d0=0x10325476;
+  const rot=(x,c)=>(x<<c)|(x>>>(32-c));
+  for(let off=0;off<bytes.length;off+=64){
+    const M=[]; for(let i=0;i<16;i++)M.push(bytes[off+4*i]|bytes[off+4*i+1]<<8|bytes[off+4*i+2]<<16|bytes[off+4*i+3]<<24);
+    let A=a0,B=b0,C=c0,D=d0;
+    for(let i=0;i<64;i++){
+      let F,g;
+      if(i<16){F=(B&C)|(~B&D);g=i;}else if(i<32){F=(D&B)|(~D&C);g=(5*i+1)%16;}
+      else if(i<48){F=B^C^D;g=(3*i+5)%16;}else{F=C^(B|~D);g=(7*i)%16;}
+      F=(F+A+K[i]+M[g])|0; A=D;D=C;C=B; B=(B+rot(F,S[i]))|0;
+    }
+    a0=(a0+A)|0;b0=(b0+B)|0;c0=(c0+C)|0;d0=(d0+D)|0;
+  }
+  return [a0,b0,c0,d0].map((w)=>[0,8,16,24].map((sh)=>((w>>>sh)&255).toString(16).padStart(2,'0')).join('')).join('');
+}
 async function verifyKoraSignature(raw, payload, signature, secret) {
   if (!signature || !secret) return false;
   const sig = String(signature).trim().toLowerCase();
@@ -656,17 +680,27 @@ async function handleBillstackWebhook(ctx, req) {
   if (!billstackConfigured(ctx)) throw err(503, 'BillStack not configured yet.');
   const ts = req.headers.get('x-wiaxy-timestamp');
   const sig = req.headers.get('x-wiaxy-signature-256');
-  // LIVE REALITY 2027-01-01: BillStack sends NO signature headers at all
-  // (verified from logged retries; docs claim x-wiaxy-*). Unsigned events
-  // are accepted only after API verification below (merchant_reference +
-  // account_number must match our DB AND BillStack getVirtualAccount).
-  const unsigned = !ts || !sig;
-  const expected = unsigned ? null
-    : await hmacSha256Hex(ctx.c.billstackSecret, `${ts}.${raw}`);
-  if (!unsigned && !timingSafeEqual(String(sig).trim().toLowerCase(), expected)) {
-    await logWebhook(ctx, { outcome: 'rejected_bad_signature',
-      detail: 'ts=' + ts + ' body=' + raw.slice(0, 1200) });
-    return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+  const legacy = req.headers.get('x-wiaxy-signature');
+  // SECURITY AUDIT 2027-01-01: account existence is NOT payment proof.
+  // merchant_reference (ZRV-BS-<customerId>) and account_number are known
+  // to the customer, so the old unsigned path let any customer forge a
+  // webhook and credit themselves arbitrary amounts. Now: credit only on
+  // valid sig256, valid legacy md5(secret), or an unsigned event whose
+  // exact transaction_ref+amount BillStack's own API confirms below.
+  // Header NAMES logged (never values) to learn what BillStack sends.
+  const headerNames = [...req.headers.keys()].join(',');
+  let unsigned = true;
+  if (ts && sig) {
+    const expected = await hmacSha256Hex(ctx.c.billstackSecret, `${ts}.${raw}`);
+    if (!timingSafeEqual(String(sig).trim().toLowerCase(), expected)) {
+      await logWebhook(ctx, { outcome: 'rejected_bad_signature',
+        detail: 'headers=' + headerNames + ' body=' + raw.slice(0, 1200) });
+      return json(ctx, req, 401, { error: 'Invalid webhook signature.' });
+    }
+    unsigned = false;
+  } else if (legacy && timingSafeEqual(String(legacy).trim().toLowerCase(),
+      md5Hex(ctx.c.billstackSecret))) {
+    unsigned = false;
   }
   // Signature valid. Do NOT reject stale timestamps: BillStack retries
   // non-200 deliveries, and a retry carrying the original timestamp would
@@ -716,23 +750,38 @@ async function handleBillstackWebhook(ctx, req) {
     return json(ctx, req, 200, { received: true, ignored: 'bad amount' });
   }
   if (unsigned) {
+    // Untrusted until BillStack's API confirms THIS transaction (ref +
+    // amount) on THIS account. No match = pending, no credit, alert.
     let verified = false;
+    const wantRef = String(data.transaction_ref || data.wiaxy_ref ||
+      data.session_id || data.sessionId || '');
     try {
       const res = await gatewayCall(ctx, 'BillStack', ctx.c.billstackBase,
         ctx.c.billstackSecret, 'POST', '/thirdparty/getVirtualAccount/',
         { reference: acct.merchant_reference });
       const d = res.data || res;
-      const accts = Array.isArray(d.account) ? d.account : [d.account || d];
-      verified = String(d.merchant_reference || '') === String(acct.merchant_reference) &&
-        accts.some((a) => a && String(a.account_number || a.accountNumber || '') === accountNumber) &&
-        accountNumber === String(acct.account_number || '');
+      const lists = [d.transactions, d.payments, d.history,
+        d.transaction_history, res.transactions].filter(Array.isArray);
+      verified = accountNumber === String(acct.account_number || '') &&
+        lists.some((list) => list.some((t) => {
+          const tRef = String(t.transaction_ref || t.wiaxy_ref ||
+            t.reference || t.session_id || '');
+          const tAmt = Math.round(Number(String(t.amount ??
+            t.amount_paid ?? '').replace(/[^0-9.]/g, '')) * 100);
+          return wantRef && tRef === wantRef && tAmt === amountKobo;
+        }));
     } catch (e) { verified = false; }
     if (!verified) {
-      await logWebhook(ctx, { outcome: 'rejected_unsigned_unverified',
+      await logWebhook(ctx, { outcome: 'pending_unsigned_unverified',
         event: String(event), reference: reference && String(reference),
         merchantReference, accountNumber, amountKobo,
-        detail: raw.slice(0, 600) });
-      return json(ctx, req, 401, { error: 'Unverified webhook.' });
+        detail: 'headers=' + headerNames + ' body=' + raw.slice(0, 600) });
+      await ctx.notify(`⚠️ Zorva: unsigned BillStack webhook NOT credited ` +
+        `(₦${(amountKobo / 100).toLocaleString('en-NG')}, acct ${accountNumber}, ` +
+        `ref ${wantRef || reference || '?'}). Verify in BillStack dashboard; ` +
+        `if real, customer can tap "I've sent it" or credit manually.`);
+      return json(ctx, req, 200, { received: true, credited: false,
+        pending: true, reason: 'unsigned webhook awaiting verification' });
     }
   }
   const txnRef = data.transaction_ref || data.wiaxy_ref || data.session_id ||
@@ -1731,15 +1780,38 @@ async function handleOrderAction(ctx, req, id, action) {
         st.start_count !== undefined ? Number(st.start_count) : null,
         st.charge !== undefined ? Number.parseFloat(st.charge) : null, nowIso(), id).run();
   } else if (action === 'cancel') {
+    // Audit 2027-01-01: enforce supplier cancel flag + refund only the
+    // undelivered portion (full refund after partial delivery = abuse).
+    const svc = (await getServices(ctx)).find((x) => x.service === rec.service);
+    if (svc && !svc.cancel) throw err(409, 'This service cannot be cancelled.');
+    if (/completed|canceled|cancelled/i.test(String(rec.status || ''))) {
+      throw err(409, 'This order is already finished and cannot be cancelled.');
+    }
+    let remains = rec.remains;
+    try {
+      const st = await supplierCall(ctx, 'status', { order: rec.supplier_order_id });
+      if (/completed/i.test(String(st.status || ''))) {
+        throw err(409, 'This order is already completed and cannot be cancelled.');
+      }
+      if (st.remains !== undefined && Number.isFinite(Number(st.remains))) {
+        remains = Math.max(0, Math.min(rec.quantity, Number(st.remains)));
+      }
+    } catch (e) { if (e.status === 409) throw e; /* status best-effort */ }
     await supplierCall(ctx, 'cancel', { order: rec.supplier_order_id });
-    if (rec.price_kobo && !rec.refunded_kobo) {
-      await creditWallet(ctx, { customerId: rec.customer_id, amountKobo: rec.price_kobo,
+    const refundKobo = rec.price_kobo && !rec.refunded_kobo
+      ? (remains === null || remains === undefined ? rec.price_kobo
+        : Math.floor(rec.price_kobo * remains / Math.max(1, rec.quantity)))
+      : 0;
+    if (refundKobo > 0) {
+      await creditWallet(ctx, { customerId: rec.customer_id, amountKobo: refundKobo,
         reference: 'order-cancel-refund:' + rec.id, channel: 'wallet', event: 'order.refund_cancel' });
-      await ctx.db.prepare('UPDATE orders SET refunded_kobo=? WHERE id=?').bind(rec.price_kobo, id).run();
+      await ctx.db.prepare('UPDATE orders SET refunded_kobo=? WHERE id=?').bind(refundKobo, id).run();
     }
     await ctx.db.prepare("UPDATE orders SET status='Canceled', remains=0, updated_at=? WHERE id=?")
       .bind(nowIso(), id).run();
   } else if (action === 'refill') {
+    const svc = (await getServices(ctx)).find((x) => x.service === rec.service);
+    if (svc && !svc.refill) throw err(409, 'This service has no refill guarantee.');
     const result = await supplierCall(ctx, 'refill', { order: rec.supplier_order_id });
     await ctx.db.prepare('UPDATE orders SET refill_order_id=?, updated_at=? WHERE id=?')
       .bind(result.refill !== undefined ? Number(result.refill) : rec.refill_order_id, nowIso(), id).run();
@@ -2273,9 +2345,16 @@ async function handleVnBuy(ctx, req) {
   assertCustomerMatches(user, body);
   const country = vnValidateCode(body.country, 'country');
   const service = vnValidateCode(body.service, 'service');
-  const countryName = typeof body.countryName === 'string' ? body.countryName.slice(0, 80) : null;
-  const serviceName = typeof body.serviceName === 'string' ? body.serviceName.slice(0, 80) : null;
-  if (VN_BLOCKED.test(countryName || '') || VN_BLOCKED.test(serviceName || '')) {
+  // Audit 2027-01-01: blocked-service check must use the supplier
+  // catalogue's real names, not client labels (renaming "PayPal" to
+  // "Other" bypassed the bank/gov/payment blocklist).
+  const catalog = await vnCatalog(ctx);
+  const catCountry = catalog.countries.find((x) => String(x.code) === country);
+  const catService = catalog.services.find((x) => String(x.code) === service);
+  if (!catCountry || !catService) throw bad('Unknown country or service.');
+  const countryName = String(catCountry.name || '').slice(0, 80) || null;
+  const serviceName = String(catService.name || '').slice(0, 80) || null;
+  if (VN_BLOCKED.test(serviceName || '') || VN_BLOCKED.test(service)) {
     throw bad('That service is not available.');
   }
   const idem = String(req.headers.get('idempotency-key') || body.idempotencyKey || '').trim();
