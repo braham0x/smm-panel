@@ -643,8 +643,8 @@
     </div>
 
     <div data-view="services" hidden><section id="services">
-        <div class="sec-head"><div><h2>Services</h2><p>Pick a category.</p></div></div>
-        <div class="svc-cats">
+        <div class="sec-head" id="svcCatsHead"><div><h2>Services</h2><p>Pick a category.</p></div></div>
+        <div class="svc-cats" id="svcCats">
           <a class="svc-cat" href="#social-media"><span class="t">Social Media</span><span class="d">Facebook, TikTok, Instagram, YouTube, X, Telegram &amp; more — followers, views, likes.</span></a>
           <a class="svc-cat live" href="#virtual-numbers"><span class="t">Virtual Numbers <span class="badge">Live</span></span><span class="d">Foreign numbers for SMS codes. Pick country, pick website, buy.</span></a>
           <a class="svc-cat" href="#proxies"><span class="t">Proxies <span class="badge">Coming soon</span></span><span class="d">Residential, mobile and static ISP proxies.</span></a>
@@ -652,6 +652,7 @@
           <a class="svc-cat" href="#esim"><span class="t">eSIM <span class="badge">Coming soon</span></span><span class="d">Travel data eSIM. Data only.</span></a>
           <a class="svc-cat" href="#telegram-subs"><span class="t">Telegram Subscribers</span><span class="d">Channel subscribers by request.</span></a>
         </div>
+        <div id="socialMediaBody">
         <div class="sec-head" id="social-media"><div><h2>Social Media</h2><p id="servicesSub">Pick a platform. Prices per 1,000, in credits.</p></div></div>
         <div class="catalogue-tools">
           <label class="sr-only" for="serviceSearch">Search all services</label>
@@ -669,6 +670,7 @@
         <div class="pick-grid" id="typePanels" hidden></div>
         <div class="grid" id="serviceGrid" hidden></div>
         <button class="btn btn-ghost show-more" id="showMoreBtn" type="button" hidden>Show more</button>
+        </div>
       </section>
       <section id="telegram-subs">
         <div class="sec-head"><div><h2>Telegram Subscribers</h2></div></div>
@@ -1471,7 +1473,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
               el.value = ""; searchQuery = ""; renderBrowse();
               if (activePlatform && activeType) loadCurrentList();
             } else if (activeType) { location.hash = "#services/" + encodeURIComponent(activePlatform); }
-            else { location.hash = "#services"; }
+            else { location.hash = "#social-media"; }
           });
           crumb.appendChild(back);
           var root = document.createElement("button");
@@ -2578,8 +2580,10 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           "terms": "faq", "privacy": "faq", "refunds": "faq", "policies": "faq",
           "wallet": "dashboard/add-funds", "checkout": "dashboard/new-order", "track": "dashboard/my-orders",
           "admin": "dashboard/settings" };
+        var SVC_SECTIONS = ["telegram-subs", "virtual-numbers", "proxies", "accounts", "esim", "zpay-business", "resellers"];
         function route() {
-          var hash = (location.hash || "").replace(/^#\/?/, "");
+          var rawHash = (location.hash || "").replace(/^#\/?/, "");
+          var hash = rawHash;
           if (ALIASES.hasOwnProperty(hash)) hash = ALIASES[hash];
           var parts = hash.split("/");
           var view = VIEWS.indexOf(parts[0]) >= 0 ? parts[0] : "home";
@@ -2587,6 +2591,26 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           if (view === "services" && window.__openServiceRoute) {
             var dec = function (v) { try { return v ? decodeURIComponent(v) : null; } catch (e) { return v || null; } };
             window.__openServiceRoute(dec(parts[1]), dec(parts[2]));
+          }
+          if (view === "services") {
+            // One category at a time: plain #services = category cards only,
+            // #social-media / #services/<platform>[/<type>] = boost picker only,
+            // #virtual-numbers etc. = that section only. Never stack them, or
+            // picking a platform lands the user in the next section below.
+            var mode = SVC_SECTIONS.indexOf(rawHash) >= 0 ? rawHash
+              : (rawHash === "services" ? "categories" : "social");
+            var svcSec = document.getElementById("services");
+            if (svcSec) svcSec.hidden = mode !== "categories" && mode !== "social";
+            ["svcCatsHead", "svcCats"].forEach(function (id) {
+              var el = document.getElementById(id);
+              if (el) el.hidden = mode !== "categories";
+            });
+            var smBody = document.getElementById("socialMediaBody");
+            if (smBody) smBody.hidden = mode !== "social";
+            SVC_SECTIONS.forEach(function (id) {
+              var el = document.getElementById(id);
+              if (el) el.hidden = mode !== id;
+            });
           }
           document.querySelectorAll("[data-view]").forEach(function (el) {
             el.hidden = el.getAttribute("data-view") !== view;
@@ -2605,7 +2629,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             });
           }
           var anchor = (location.hash || "").replace(/^#/, "");
-          var target = anchor && anchor.indexOf("/") < 0 ? document.getElementById(anchor) : null;
+          var target = view !== "services" && anchor && anchor.indexOf("/") < 0 ? document.getElementById(anchor) : null;
           if (target && !target.closest("[hidden]")) target.scrollIntoView();
           else window.scrollTo(0, 0);
         }
