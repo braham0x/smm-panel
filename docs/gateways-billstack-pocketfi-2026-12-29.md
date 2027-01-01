@@ -84,3 +84,15 @@ Migration 0007_gateway_payments.sql applied live via deploy.py.
   (name/phone still filled), should get Providus (or Safehaven)
   account, retry ₦100 from PalmPay. If that also flags, try another
   sender app (OPay/bank) to isolate PalmPay, then BillStack support.
+
+## Update 2027-01-01 (Braham feedback)
+- No name/phone form: BillStack account auto-created from Zorva email
+  (name derived from email local part; placeholder phone 08000000000,
+  env BILLSTACK_DEFAULT_PHONE). If BillStack rejects placeholder, API
+  returns 422 code=needs_phone and payment page asks phone only.
+- Dedicated payment page #dashboard/pay-transfer: loading spinner, big
+  amount + big account number, Copy account number / Copy all details,
+  bank/name/amount rows, 8s balance polling + manual check, paid state,
+  back button.
+- Deposit page shows only BillStack bank transfer + ZPay USDT.
+  Removed: Kora, PocketFi, Card, generic virtual-account options.

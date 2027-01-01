@@ -137,8 +137,10 @@ async function mockFetch(url, init = {}) {
       if ((globalThis.__bsFailBanks || []).includes(body.bank)) {
         return reply({ status: false, message: 'bank not enabled' }, 400);
       }
-      assert.equal(body.firstName, 'Test'); assert.equal(body.lastName, 'User');
-      assert.equal(body.phone, '09029163518');
+      assert.ok(body.firstName && body.lastName && body.phone, 'identity present');
+      if (globalThis.__bsRejectPlaceholder && body.phone === '08000000000') {
+        return reply({ status: false, message: 'invalid phone number' }, 400);
+      }
       globalThis.__bsInit = body;
       return reply({ status: true, message: 'ok', data: { reference: 'BS-REF-1',
         merchant_reference: body.reference, customer: body.email,
@@ -746,10 +748,11 @@ await test('billstack account + signed webhook credits once, bad sig/stale 401, 
     { body: { email: 'bs@test.com', password: 'password123' } });
   const tk = reg.data.token;
   assert.equal((await gc('POST', '/api/payments/billstack/account', { body: {} })).status, 401);
-  assert.equal((await gc('POST', '/api/payments/billstack/account',
-    { token: tk, body: {} })).status, 400); // name/phone required by BillStack
-  const acct = await gc('POST', '/api/payments/billstack/account',
-    { token: tk, body: { firstName: 'Test', lastName: 'User', phone: '09029163518' } });
+  // No form: identity auto-derived from email, placeholder phone.
+  const acct = await gc('POST', '/api/payments/billstack/account', { token: tk, body: {} });
+  assert.equal(globalThis.__bsInit.firstName, 'Bs');
+  assert.equal(globalThis.__bsInit.lastName, 'Customer');
+  assert.equal(globalThis.__bsInit.phone, '08000000000');
   assert.equal(acct.status, 201);
   assert.equal(acct.data.virtualAccount.accountNumber, '7012345678');
   assert.equal(acct.data.virtualAccount.bankName, 'Providus Bank'); // 9PSB last (fraud-flagged)
@@ -797,10 +800,33 @@ await test('billstack bank fallback: Providus rejected -> Safehaven account', as
     const reg = await gc('POST', '/api/auth/register',
       { body: { email: 'bs2@test.com', password: 'password123' } });
     const acct = await gc('POST', '/api/payments/billstack/account',
-      { token: reg.data.token, body: { firstName: 'Test', lastName: 'User', phone: '09029163518' } });
+      { token: reg.data.token, body: {} });
     assert.equal(acct.status, 201);
     assert.equal(acct.data.virtualAccount.bankName, 'Safehaven MFB');
   } finally { globalThis.__bsFailBanks = []; }
+});
+await test('billstack placeholder phone rejected -> 422 needs_phone, phone-only retry works', async () => {
+  globalThis.__bsRejectPlaceholder = true;
+  try {
+    const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });
+    const gc = async (method, path, { body, token } = {}) => {
+      const res = await gapp.fetch(new Request('https://api.zorvahub.org' + path, { method,
+        headers: { 'Content-Type': 'application/json', Origin: 'https://zorvahub.org',
+          ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body) }));
+      return { status: res.status, data: await res.json().catch(() => null) };
+    };
+    const reg = await gc('POST', '/api/auth/register',
+      { body: { email: 'ada.lovelace@test.com', password: 'password123' } });
+    const no = await gc('POST', '/api/payments/billstack/account', { token: reg.data.token, body: {} });
+    assert.equal(no.status, 422); assert.equal(no.data.code, 'needs_phone');
+    const yes = await gc('POST', '/api/payments/billstack/account',
+      { token: reg.data.token, body: { phone: '09029163518' } });
+    assert.equal(yes.status, 201);
+    assert.equal(globalThis.__bsInit.firstName, 'Ada');
+    assert.equal(globalThis.__bsInit.lastName, 'Lovelace');
+    assert.equal(globalThis.__bsInit.phone, '09029163518');
+  } finally { globalThis.__bsRejectPlaceholder = false; }
 });
 await test('pocketfi initialize + webhook/verify credits once, amount mismatch refused, bad sig 401', async () => {
   const gapp = createHandler({ ...env, DB: fakeD1() }, { fetchImpl: mockFetch });

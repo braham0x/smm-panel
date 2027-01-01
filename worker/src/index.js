@@ -77,6 +77,11 @@ function cfg(env) {
     // PALMPAY excluded: requires each customer's NIN/BVN.
     billstackBanks: String(env.BILLSTACK_BANK || 'PROVIDUS,SAFEHAVEN,9PSB')
       .split(',').map((x) => x.trim().toUpperCase()).filter(Boolean),
+    // Placeholder phone for auto-created BillStack accounts (Braham
+    // 2027-01-01: customers must not fill name/phone). BillStack docs mark
+    // phone required; if it rejects the placeholder, handler returns
+    // needsPhone and site asks phone only as fallback.
+    billstackDefaultPhone: String(env.BILLSTACK_DEFAULT_PHONE || '08000000000').trim(),
     pocketfiSecret: String(env.POCKETFI_SECRET_KEY || '').trim(),
     pocketfiBusinessId: String(env.POCKETFI_BUSINESS_ID || '').trim(),
     pocketfiBase: (env.POCKETFI_BASE_URL || 'https://api.pocketfi.ng/api/v1').replace(/\/+$/, ''),
@@ -553,6 +558,23 @@ async function createBillstackAccount(ctx, user, firstName, lastName, phone) {
   }
   throw lastErr || err(502, 'BillStack account creation failed.');
 }
+function deriveBillstackIdentity(ctx, user, body) {
+  // No customer form (Braham 2027-01-01): name from Zorva email, phone
+  // placeholder unless customer supplied one in fallback flow.
+  const cap = (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+  const local = String(user.email || '').split('@')[0];
+  const parts = local.split(/[^A-Za-z]+/).filter((w) => w.length >= 2).map(cap);
+  const givenFirst = String(body.firstName || '').trim().slice(0, 100);
+  const givenLast = String(body.lastName || '').trim().slice(0, 100);
+  const givenPhone = String(body.phone || '').replace(/[^\d+]/g, '').slice(0, 20);
+  const phoneOk = givenPhone.replace(/\D/g, '').length >= 10;
+  return {
+    firstName: givenFirst || parts[0] || 'Zorva',
+    lastName: givenLast || parts.slice(1).join(' ') || 'Customer',
+    phone: phoneOk ? givenPhone : ctx.c.billstackDefaultPhone,
+    phoneIsPlaceholder: !phoneOk,
+  };
+}
 async function handleBillstackAccount(ctx, req) {
   await rateLimit(ctx, req, 'fund', 30);
   const user = await requireUser(ctx, req);
@@ -563,42 +585,44 @@ async function handleBillstackAccount(ctx, req) {
   const existing = await ctx.db.prepare(
     "SELECT * FROM gateway_accounts WHERE customer_id=? AND gateway='billstack'")
     .bind(user.customerId).first();
-  const firstName = String(body.firstName || '').trim().slice(0, 100);
-  const lastName = String(body.lastName || '').trim().slice(0, 100);
-  const phone = String(body.phone || '').replace(/[^\d+]/g, '').slice(0, 20);
-  const hasIdentity = firstName && lastName && phone.replace(/\D/g, '').length >= 10;
+  const idn = deriveBillstackIdentity(ctx, user, body);
+  const showExisting = () => json(ctx, req, 200, { customerId: user.customerId, existing: true,
+    virtualAccount: { accountNumber: existing.account_number,
+      accountName: existing.account_name, bankName: existing.bank_name },
+    note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
   if (existing && existing.account_number) {
-    // Upgrade a legacy 9PSB account (sender apps flag them) to the
-    // preferred bank when the customer resubmits name/phone. Same
-    // merchant reference: BillStack allows one account per bank per
-    // customer, and the webhook credits by reference either way.
+    // Upgrade legacy 9PSB (sender apps flag them) automatically, no form.
     const is9psb = /9psb/i.test(String(existing.bank_name || ''));
-    if (!is9psb || !hasIdentity || ctx.c.billstackBanks[0] === '9PSB') {
-      return json(ctx, req, 200, { customerId: user.customerId, existing: true,
-        virtualAccount: { accountNumber: existing.account_number,
-          accountName: existing.account_name, bankName: existing.bank_name },
-        note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
-    }
+    if (!is9psb || ctx.c.billstackBanks[0] === '9PSB') return showExisting();
     try {
-      const va = await createBillstackAccount(ctx, user, firstName, lastName, phone);
+      const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone);
       if (va.accountNumber !== existing.account_number) {
         return json(ctx, req, 200, { customerId: user.customerId, existing: false,
           upgraded: true, virtualAccount: va,
-          note: 'New account number — use this one. Credits land automatically (1 credit = \u20a61).' });
+          note: 'New account number \u2014 use this one. Credits land automatically (1 credit = \u20a61).' });
       }
-    } catch { /* keep showing the existing account */ }
-    return json(ctx, req, 200, { customerId: user.customerId, existing: true,
-      virtualAccount: { accountNumber: existing.account_number,
-        accountName: existing.account_name, bankName: existing.bank_name },
+    } catch (e) {
+      if (idn.phoneIsPlaceholder && /phone/i.test(e.message || '')) {
+        throw Object.assign(err(422, 'Your bank needs a phone number for this account.'),
+          { code: 'needs_phone' });
+      }
+      /* else keep showing existing account */
+    }
+    return showExisting();
+  }
+  try {
+    const va = await createBillstackAccount(ctx, user, idn.firstName, idn.lastName, idn.phone);
+    return json(ctx, req, 201, { customerId: user.customerId, existing: false,
+      virtualAccount: va,
       note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
+  } catch (e) {
+    if (idn.phoneIsPlaceholder) {
+      // Placeholder rejected (any reason): minimal fallback = phone only.
+      throw Object.assign(err(422, 'Your bank needs a phone number for this account.'),
+        { code: 'needs_phone', cause: e.message });
+    }
+    throw e;
   }
-  if (!hasIdentity) {
-    throw bad('BillStack needs your first name, last name and phone number for the account.');
-  }
-  const va = await createBillstackAccount(ctx, user, firstName, lastName, phone);
-  return json(ctx, req, 201, { customerId: user.customerId, existing: false,
-    virtualAccount: va,
-    note: 'Transfer any amount to this account; credits land automatically (1 credit = \u20a61).' });
 }
 async function handleBillstackWebhook(ctx, req) {
   const raw = await req.text();
@@ -2604,7 +2628,7 @@ export function createHandler(env, deps) {
       catch (e) {
         const status = e && Number.isInteger(e.status) ? e.status : 500;
         console.error(`[zorva-worker] ${req.method} ${new URL(req.url).pathname} -> ${status} ${e.message}`);
-        return json(ctx, req, status, { error: status >= 500 && !e.status ? 'Internal server error' : e.message },
+        return json(ctx, req, status, { error: status >= 500 && !e.status ? 'Internal server error' : e.message, ...(e.code ? { code: e.code } : {}) },
           e.retryAfter ? { 'Retry-After': String(e.retryAfter) } : {});
       }
     },

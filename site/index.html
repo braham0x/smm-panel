@@ -406,6 +406,19 @@
       .zpay-invoice .inv-meta { border-top:1px solid var(--line); padding-top:12px; color:var(--ink-2); font-size:.88rem; font-weight:600; display:flex; flex-wrap:wrap; gap:4px 16px; }
       .zpay-invoice .inv-done { margin-top:14px; border-radius:12px; padding:14px; text-align:center; font-size:1.05rem; font-weight:800; background:var(--accent-soft); color:var(--accent); }
       .zpay-invoice .inv-done.expired { background:var(--surface-2); color:var(--danger); }
+      .pay-page { max-width:560px; margin:0 auto; }
+      .pay-card { border:2px solid var(--accent); border-radius:18px; padding:22px 18px; background:var(--surface); text-align:center; }
+      .pay-amt { font-size:clamp(2rem,9vw,2.8rem); font-weight:800; line-height:1.1; }
+      .pay-acct { font-size:clamp(1.9rem,9vw,2.7rem); font-weight:800; letter-spacing:.06em; line-height:1.15; word-break:break-all; margin:6px 0; font-variant-numeric:tabular-nums; }
+      .pay-lbl { color:var(--ink-2); font-size:.85rem; font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
+      .pay-row { display:flex; justify-content:space-between; gap:12px; padding:10px 2px; border-top:1px solid var(--line); text-align:left; }
+      .pay-row b { text-align:right; word-break:break-word; }
+      .pay-spin { width:44px; height:44px; margin:18px auto; border-radius:50%; border:5px solid var(--line); border-top-color:var(--accent); animation:payspin .8s linear infinite; }
+      @keyframes payspin { to { transform:rotate(360deg); } }
+      .pay-status { margin-top:14px; font-weight:700; color:var(--ink-2); }
+      .pay-status.paid { color:var(--accent); font-size:1.1rem; }
+      .pay-actions { display:grid; gap:10px; margin-top:16px; }
+      .pay-actions .btn { width:100%; padding:14px; font-size:1.05rem; }
       .instant-answer { display:none; margin-top:12px; background:var(--accent-soft); color:var(--ink); border-radius:10px; padding:12px 14px; font-size:.92rem; }
       .instant-answer.show { display:block; }
       .instant-answer b { color:var(--accent); }
@@ -998,10 +1011,6 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             <div class="pay-options fund-options" role="radiogroup" aria-label="Funding method">
               <label class="pay-opt"><input type="radio" name="fundmethod" value="billstack" checked />
                 <span class="box"><span class="t">Bank transfer — BillStack</span><span class="s" id="billstackSub">Your own account number · ₦</span></span></label>
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="transfer" />
-                <span class="box"><span class="t">Bank transfer</span><span class="s">Virtual account</span></span></label>
-              <label class="pay-opt"><input type="radio" name="fundmethod" value="card" />
-                <span class="box"><span class="t">Card</span><span class="s">Visa · Mastercard</span></span></label>
               <label class="pay-opt"><input type="radio" name="fundmethod" value="crypto" />
                 <span class="box"><span class="t">ZPay — USDT</span><span class="s">BEP-20 · Polygon · Solana</span></span></label>
             </div>
@@ -1016,16 +1025,6 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
               <div class="zpay-warn">Tap <b>Add funds</b> below ↓<br />Then copy the big address. Send the exact amount.</div>
               <p class="verify-line">✓ Verify token only — <span id="zpayContractLabel">USDT · BEP-20 (BNB Smart Chain)</span>: <code id="zpayContract">0x55d398326f99059fF775485246999027B3197955</code> <span class="dont">✕ Don't send here</span></p>
             </div>
-            <div class="zpay-panel" id="detailsPanel">
-              <h4>Your details</h4>
-              <p class="sub" id="detailsSub">Your bank needs your name and phone for the transfer account.</p>
-              <label class="f-label" for="bsFirst">First name</label>
-              <input class="f-input" id="bsFirst" type="text" autocomplete="given-name" />
-              <label class="f-label" for="bsLast">Last name</label>
-              <input class="f-input" id="bsLast" type="text" autocomplete="family-name" />
-              <label class="f-label" for="bsPhone">Phone number</label>
-              <input class="f-input" id="bsPhone" type="tel" autocomplete="tel" placeholder="0902 000 0000" />
-            </div>
             <div class="pay-detail" id="fundDetail"></div>
             <button class="btn btn-primary place-btn" id="fundBtn" type="button">Add funds</button>
             <div class="zpay-invoice" id="zpayInvoice" aria-live="polite"></div>
@@ -1037,6 +1036,12 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           </div>
         </div>
       </section></div>
+
+      <div class="dash-panel" data-dash="pay-transfer"><div class="pay-page">
+        <button class="btn btn-ghost" id="payBackBtn" type="button">&larr; Back</button>
+        <h2 class="dash-title" style="margin-top:12px">Pay by bank transfer</h2>
+        <div id="payPageBody" aria-live="polite"></div>
+      </div></div>
 
       <div class="dash-panel" data-dash="transactions"><h2 class="dash-title">Transactions</h2>
         <div id="txList"><div class="empty">No transactions yet.</div></div></div>
@@ -1157,6 +1162,7 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
             if (!res.ok) {
               var err = new Error(body && body.error ? body.error : "Something went wrong. Try again.");
               err.status = res.status;
+              err.code = body && body.code;
               throw err;
             }
             return body;
@@ -1718,8 +1724,6 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
       /* ---------- wallet funding ---------- */
       var FUND_LABELS = {
         billstack: "BillStack — bank transfer (₦)",
-        transfer: "Bank transfer",
-        card: "Card",
         crypto: "ZPay — USDT"
       };
       var ZPAY_NETWORKS = {
@@ -1746,8 +1750,6 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         var amt = fundAmount();
         var zp = document.getElementById("zpayPanel");
         if (zp) zp.classList.toggle("show", method === "crypto");
-        var pp = document.getElementById("detailsPanel");
-        if (pp) pp.classList.toggle("show", method === "billstack");
         var net = ZPAY_NETWORKS[zpayNetwork()];
         var contractEl = document.getElementById("zpayContract");
         if (contractEl) contractEl.textContent = net.contract;
@@ -1882,6 +1884,101 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
           renderFundState(); renderWallet();
         }).catch(function () {});
       }
+
+      /* ---------- dedicated bank-transfer payment page ---------- */
+      var payPoll = null, payState = null;
+      function stopPayPoll() { if (payPoll) { clearInterval(payPoll); payPoll = null; } }
+      function payBody(html) { document.getElementById("payPageBody").innerHTML = html; }
+      function openPayPage(amt) {
+        payState = { amt: amt, balanceBefore: walletBalance, va: null };
+        location.hash = "#dashboard/pay-transfer";
+        window.scrollTo(0, 0);
+        payBody('<div class="pay-card"><div class="pay-spin" role="status" aria-label="Loading"></div>' +
+          '<p class="pay-status">Getting your account number…</p></div>');
+        fetchBillstackAccount({});
+      }
+      function fetchBillstackAccount(extra) {
+        apiFetch("/api/payments/billstack/account", { method: "POST", body: JSON.stringify(extra || {}) })
+          .then(function (res) {
+            var va = res.virtualAccount || {};
+            if (!va.accountNumber) { renderPayError("Account number not ready yet."); return; }
+            payState.va = va; renderPayPage(); startPayPoll(); loadAccount();
+          }).catch(function (e) {
+            if (e.code === "needs_phone" || e.status === 422) renderPayPhone();
+            else if (e.status === 503) { billstackConfigured = false; renderFundState(); renderPayError("Bank transfer is coming soon — use ZPay USDT for now."); }
+            else renderPayError(e.message);
+          });
+      }
+      function renderPayPhone() {
+        payBody('<div class="pay-card"><h3>One more thing</h3>' +
+          '<p class="note">Your bank needs a phone number to open this transfer account.</p>' +
+          '<label class="f-label" for="payPhone" style="text-align:left">Phone number</label>' +
+          '<input class="f-input" id="payPhone" type="tel" autocomplete="tel" placeholder="0902 000 0000" />' +
+          '<div class="pay-actions"><button class="btn btn-primary" id="payPhoneBtn" type="button">Continue</button></div></div>');
+        document.getElementById("payPhoneBtn").addEventListener("click", function () {
+          var ph = document.getElementById("payPhone").value.trim();
+          if (ph.replace(/\D/g, "").length < 10) { toast("Enter a valid phone number"); return; }
+          payBody('<div class="pay-card"><div class="pay-spin"></div><p class="pay-status">Getting your account number…</p></div>');
+          fetchBillstackAccount({ phone: ph });
+        });
+      }
+      function renderPayError(msg) {
+        stopPayPoll();
+        payBody('<div class="pay-card"><p class="pay-status">' + esc(msg) + '</p>' +
+          '<div class="pay-actions"><button class="btn btn-primary" id="payRetryBtn" type="button">Try again</button></div></div>');
+        document.getElementById("payRetryBtn").addEventListener("click", function () { openPayPage(payState ? payState.amt : fundAmount()); });
+      }
+      function renderPayPage() {
+        var va = payState.va, amt = payState.amt;
+        payBody('<div class="pay-card">' +
+          '<div class="pay-lbl">Transfer exactly</div><div class="pay-amt">₦' + Number(amt).toLocaleString("en-NG") + '</div>' +
+          '<p class="note">1 credit = ₦1 · you get ' + credits(amt) + '</p>' +
+          '<div class="pay-lbl" style="margin-top:16px">Account number</div>' +
+          '<div class="pay-acct" id="payAcctNum">' + esc(va.accountNumber) + '</div>' +
+          '<div class="pay-actions"><button class="btn btn-primary" id="payCopyAcct" type="button">' + COPY_ICON + ' Copy account number</button></div>' +
+          '<div style="margin-top:14px">' +
+          '<div class="pay-row"><span>Bank</span><b>' + esc(va.bankName || "—") + '</b></div>' +
+          '<div class="pay-row"><span>Account name</span><b>' + esc(va.accountName || "—") + '</b></div>' +
+          '<div class="pay-row"><span>Amount</span><b>₦' + Number(amt).toLocaleString("en-NG") + '</b></div></div>' +
+          '<div class="pay-actions"><button class="btn btn-ghost" id="payCopyAll" type="button">Copy all details</button>' +
+          '<button class="btn btn-ghost" id="payCheckBtn" type="button">I\'ve sent it — check</button></div>' +
+          '<p class="pay-status" id="payStatus">Waiting for your transfer… credits land automatically.</p>' +
+          '<p class="note">Send from any bank app. Keep this page open — it checks by itself.</p></div>');
+        document.getElementById("payCopyAcct").addEventListener("click", function () {
+          copyValue(String(va.accountNumber), this, "Account number copied");
+        });
+        document.getElementById("payCopyAll").addEventListener("click", function () {
+          copyValue("Bank: " + (va.bankName || "") + "\nAccount number: " + va.accountNumber +
+            "\nAccount name: " + (va.accountName || "") + "\nAmount: ₦" + amt, this, "Details copied");
+        });
+        document.getElementById("payCheckBtn").addEventListener("click", function () { checkPayLanded(true); });
+      }
+      function checkPayLanded(manual) {
+        return apiFetch("/api/wallet/me").then(function (w) {
+          var bal = w && w.balanceNgn != null ? w.balanceNgn : walletBalance;
+          if (payState && bal > payState.balanceBefore) {
+            stopPayPoll();
+            var gained = bal - payState.balanceBefore;
+            walletBalance = bal; renderWallet();
+            var st = document.getElementById("payStatus");
+            if (st) { st.className = "pay-status paid"; st.textContent = "✓ Paid — " + credits(gained) + " added. Balance: " + credits(bal); }
+            toast("Wallet credited"); loadAccount();
+            return true;
+          }
+          if (manual) toast("Not seen yet — give it a minute, this page keeps checking");
+          return false;
+        }).catch(function () { return false; });
+      }
+      function startPayPoll() {
+        stopPayPoll();
+        payPoll = setInterval(function () {
+          if ((location.hash || "").indexOf("pay-transfer") < 0) { stopPayPoll(); return; }
+          checkPayLanded(false);
+        }, 8000);
+      }
+      document.getElementById("payBackBtn").addEventListener("click", function () {
+        stopPayPoll(); location.hash = "#dashboard/add-funds";
+      });
       document.getElementById("fundBtn").addEventListener("click", function () {
         var amt = fundAmount();
         if (amt < 100) { toast("Minimum 100 credits"); document.getElementById("fundAmount").focus(); return; }
@@ -1891,53 +1988,9 @@ Webhook: invoice.paid, header X-ZPay-Signature: sha256=&lt;hmac&gt;</pre></detai
         btn.disabled = true;
         var done = function () { btn.disabled = false; };
         if (method === "billstack") {
-          if (billstackConfigured === false) {
-            done(); toast("BillStack is coming soon — use ZPay USDT for now"); return;
-          }
-          var bsBody = { firstName: document.getElementById("bsFirst").value.trim(),
-            lastName: document.getElementById("bsLast").value.trim(),
-            phone: document.getElementById("bsPhone").value.trim() };
-          if (!bsBody.firstName || !bsBody.lastName || bsBody.phone.replace(/\D/g, "").length < 10) {
-            done(); toast("Enter your first name, last name and phone for BillStack"); return;
-          }
-          apiFetch("/api/payments/billstack/account", { method: "POST", body: JSON.stringify(bsBody) })
-            .then(function (res) {
-              done();
-              var va = res.virtualAccount || {};
-              if (va.accountNumber) {
-                showFundResult("Transfer to your own Zorva account:\nAccount number: " + va.accountNumber +
-                  "\nBank: " + (va.bankName || "—") + "\nAccount name: " + (va.accountName || "—") +
-                  "\nSend any amount — 1 credit = ₦1, credits land automatically.");
-                loadAccount();
-              } else toast("Account number not ready yet. Try again shortly.");
-            }).catch(function (e) {
-              done();
-              if (e.status === 503) { billstackConfigured = false; renderFundState(); toast("BillStack is coming soon — use ZPay USDT for now"); }
-              else fundError(e);
-            });
-        } else if (method === "card") {
-          apiFetch("/api/wallet/fund/card", { method: "POST", body: JSON.stringify({ amountNgn: amt }) })
-            .then(function (res) {
-              done();
-              if (res.authorizationUrl) {
-                showFundResult("Redirecting to checkout…\nReference: " + res.reference + "\nCredits: " + credits(res.amountNgn));
-                var a=document.createElement("a"); a.href=res.authorizationUrl; document.body.appendChild(a); a.click();
-              } else fundError(new Error("Checkout unavailable. Try again."));
-            }).catch(function (e) { done(); fundError(e); });
-        } else if (method === "transfer") {
-          apiFetch("/api/wallet/fund/virtual-account", { method: "POST", body: "{}" })
-            .then(function (res) {
-              done();
-              var va = res.virtualAccount || {};
-              if (va.accountNumber) {
-                showFundResult("Transfer to your virtual account:\nAccount number: " + va.accountNumber +
-                  "\nBank: " + (va.bankName || "—") + "\nAccount name: " + (va.accountName || "—") +
-                  "\nCredits: " + credits(amt));
-                loadAccount();
-              } else {
-                toast("Account number not ready yet. Try again shortly.");
-              }
-            }).catch(function (e) { done(); fundError(e); });
+          done();
+          if (billstackConfigured === false) { toast("BillStack is coming soon — use ZPay USDT for now"); return; }
+          openPayPage(amt);
         } else {
           var net = zpayNetwork();
           apiFetch("/api/wallet/fund/crypto", { method: "POST", body: JSON.stringify({ amountNgn: amt, network: net }) })
