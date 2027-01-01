@@ -9,6 +9,12 @@ Add Funds shows "Coming soon" until secrets are set. No signup/spend done.
 - Secret to add in Cloudflare Worker zorva-api: BILLSTACK_SECRET_KEY
   (Bill_Stack-SEC-KEY-... from Settings → API Keys). Optional var
   BILLSTACK_BANK = 9PSB (default) / SAFEHAVEN / PROVIDUS / PALMPAY.
+- Public key received from Braham 2027-01-01 and wired as plain var
+  BILLSTACK_PUBLIC_KEY (wrangler.toml + deploy.py VARS + cfg), deployed;
+  health shows billstack {configured:false, publicKeySet:true} until the
+  secret is added. Remaining: Braham adds BILLSTACK_SECRET_KEY secret in
+  Cloudflare, sets webhook URL in BillStack dashboard, then ₦100 test
+  (create account, transfer, confirm credit + account-name display).
 - Webhook URL to set in BillStack dashboard:
   https://zorva-api.abrahamomogunloye.workers.dev/api/payments/billstack/webhook
 - Flow: user taps "Get my account number" → POST /reserved-accounts

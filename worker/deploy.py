@@ -35,6 +35,8 @@ VARS = {
     "BALANCE_ALERTS_ENABLED": "false",
     "BALANCE_ALERT_SMMGEN_USD": "2", "BALANCE_ALERT_GRIZZLY_USD": "1",
     "BALANCE_ALERT_FIVESIM": "1", "BALANCE_POLL_MINUTES": "60",
+    # BillStack public key (safe; secret is a Worker secret, Braham adds it).
+    "BILLSTACK_PUBLIC_KEY": "Bill_Stack-PUB-KEY-53dbe8e9929e13840cb31c21846b65e3",
 }
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

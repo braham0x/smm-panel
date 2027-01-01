@@ -38,5 +38,7 @@ CRYPTO_CONFIRMATIONS_SOLANA = "32"
 CRYPTO_INVOICE_EXPIRY_MINUTES = "30"
 # Supplier balance alerts OFF pre-launch (2026-12-24); set "true" to re-enable.
 BALANCE_ALERTS_ENABLED = "false"
+# BillStack public key (safe to expose; secret stays a Worker secret).
+BILLSTACK_PUBLIC_KEY = "Bill_Stack-PUB-KEY-53dbe8e9929e13840cb31c21846b65e3"
 
 # Secrets (wrangler secret put / dashboard): BILLSTACK_SECRET_KEY, POCKETFI_SECRET_KEY, POCKETFI_BUSINESS_ID
